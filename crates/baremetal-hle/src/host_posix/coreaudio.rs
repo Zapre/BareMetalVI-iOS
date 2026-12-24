@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use crate::modules::sound_calls::{self, Desk, Keeper, PASS};
+use crate::modules::sound_calls::{self, Desk, Keeper, PASS, Told};
 use crate::modules::sound_halts::{self, Fill, Halts};
 
 /// Fills a buffer of interleaved float frames or handles an output failure.
@@ -54,6 +54,13 @@ static WINDOW_MUTE: AtomicBool = AtomicBool::new(false);
 /// Keep the hardware queue open so the menu can restore audio without reopening streams.
 pub fn set_windowed_mute(muted: bool) {
     WINDOW_MUTE.store(muted, Ordering::Relaxed);
+}
+
+/// The app rests (`true`: it left the front, a phone call came, its menu is up): every queue pauses and no
+/// callback asks the title for sound. `false`: they go on. How many queues did not start: after a call the
+/// system gives the sound back a moment late, and the caller asks again. Any thread, any number of times.
+pub fn set_resting(on: bool) -> usize {
+    DEFAULT_HUB.rest(on)
 }
 
 /// CoreAudio, or the silent clock if it cannot open or `BAREMETAL_MUTE` is on.
@@ -137,6 +144,7 @@ unsafe extern "C" {
         descriptions: *const c_void,
     ) -> OSStatus;
     fn AudioQueueStart(queue: AudioQueueRef, start_time: *const c_void) -> OSStatus;
+    fn AudioQueuePause(queue: AudioQueueRef) -> OSStatus;
     fn AudioQueueStop(queue: AudioQueueRef, immediate: u8) -> OSStatus;
     fn AudioQueueDispose(queue: AudioQueueRef, immediate: u8) -> OSStatus;
 }
@@ -186,6 +194,7 @@ struct QueueApi {
     enqueue_buffer:
         unsafe extern "C" fn(AudioQueueRef, *mut AudioQueueBuffer, u32, *const c_void) -> OSStatus,
     start: unsafe extern "C" fn(AudioQueueRef, *const c_void) -> OSStatus,
+    pause: unsafe extern "C" fn(AudioQueueRef) -> OSStatus,
     stop: unsafe extern "C" fn(AudioQueueRef, u8) -> OSStatus,
     dispose: unsafe extern "C" fn(AudioQueueRef, u8) -> OSStatus,
     retry_delay: Duration,
@@ -196,6 +205,7 @@ const REAL_API: QueueApi = QueueApi {
     allocate_buffer: AudioQueueAllocateBuffer,
     enqueue_buffer: AudioQueueEnqueueBuffer,
     start: AudioQueueStart,
+    pause: AudioQueuePause,
     stop: AudioQueueStop,
     dispose: AudioQueueDispose,
     retry_delay: Duration::from_millis(START_RETRY_MS),
@@ -228,6 +238,8 @@ struct MixerState {
     calls: AtomicU64,
     silence_ms: AtomicU64,
     refused: AtomicBool,
+    /// The device was paused by the app and goes on: its next callback is no end of a halt.
+    rested: AtomicBool,
 }
 
 /// Owned 1-to-1 by one `AudioQueueRef`: mutated only by its serial `refill` callback, then freed
@@ -286,6 +298,8 @@ struct Hub {
     /// Whether each queue gets a keeper.
     kept: bool,
     queues: Mutex<BTreeMap<(u32, u32), Arc<MixerQueue>>>,
+    /// The app rests ([`set_resting`]): changed only with `queues` locked.
+    resting: AtomicBool,
 }
 
 static DEFAULT_HUB: LazyLock<Hub> = LazyLock::new(|| {
@@ -376,6 +390,9 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
             ctx.state.calls.fetch_add(1, Ordering::Relaxed);
         }
         let halts = &mut *ctx.halts.get();
+        if started && ctx.state.rested.swap(false, Ordering::AcqRel) {
+            halts.paused();
+        }
         if std::ptr::eq(buffer, ctx.silence.get()) {
             ctx.state.silence_ms.store(0, Ordering::Relaxed);
             let back = halts.silence_back(Instant::now());
@@ -471,12 +488,25 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
 }
 
 impl Device {
+    fn rest(&self, on: bool) -> OSStatus {
+        // SAFETY: our queue, disposed only when this is dropped. Pausing a paused queue and starting a running one do
+        // nothing.
+        unsafe {
+            if on {
+                (self.api.pause)(self.queue)
+            } else {
+                (self.api.start)(self.queue, std::ptr::null())
+            }
+        }
+    }
+
     fn open_once(
         api: QueueApi,
         format: &AudioStreamBasicDescription,
         bytes: u32,
         state: Arc<MixerState>,
         rising: bool,
+        resting: bool,
     ) -> Result<Device, (&'static str, OSStatus)> {
         let sample_count = bytes as usize / size_of::<f32>();
         let each = Duration::from_micros(u64::from(bytes / format.bytes_per_frame) * 1_000_000 / format.sample_rate as u64);
@@ -556,11 +586,15 @@ impl Device {
                 return Err(("AudioQueueEnqueueBuffer", status));
             }
         }
-        // SAFETY: the queue just primed.
-        let status = unsafe { (api.start)(queue, std::ptr::null()) };
-        if status != 0 {
-            cleanup(queue);
-            return Err(("AudioQueueStart", status));
+        // Opened while the app rests: it starts with the others. The system refuses a start during a phone
+        // call, and the stream would be left on the silent clock for good.
+        if !resting {
+            // SAFETY: the queue just primed.
+            let status = unsafe { (api.start)(queue, std::ptr::null()) };
+            if status != 0 {
+                cleanup(queue);
+                return Err(("AudioQueueStart", status));
+            }
         }
         // SAFETY: `ctx` stays alive until `Device::drop` disposes `queue`.
         unsafe { (*ctx).started.store(true, Ordering::Release) };
@@ -568,7 +602,7 @@ impl Device {
     }
 
     /// `rising`: in place of one that is gone, so that the sound comes back softly.
-    fn open(api: QueueApi, rate: u32, channels: u32, state: &Arc<MixerState>, rising: bool) -> io::Result<Device> {
+    fn open(api: QueueApi, rate: u32, channels: u32, state: &Arc<MixerState>, rising: bool, resting: bool) -> io::Result<Device> {
         if rate == 0 || channels == 0 {
             return Err(io::Error::other(format!(
                 "invalid CoreAudio stream format: {rate} Hz, {channels} channels"
@@ -591,7 +625,7 @@ impl Device {
         // one on each retry instead of calling `AudioQueueStart` again on the broken handle.
         let mut last = ("AudioQueueStart", 0);
         for attempt in 0..RETRIES {
-            match Self::open_once(api, &format, bytes, state.clone(), rising) {
+            match Self::open_once(api, &format, bytes, state.clone(), rising, resting) {
                 Ok(d) => return Ok(d),
                 Err((what, status)) => {
                     last = (what, status);
@@ -617,7 +651,7 @@ impl Device {
 }
 
 impl MixerQueue {
-    fn open(api: QueueApi, rate: u32, channels: u32, kept: bool) -> io::Result<Arc<MixerQueue>> {
+    fn open(api: QueueApi, rate: u32, channels: u32, kept: bool, resting: bool) -> io::Result<Arc<MixerQueue>> {
         let state = Arc::new(MixerState {
             slots: Mutex::new(MixerSlots::default()),
             failed: AtomicBool::new(false),
@@ -625,8 +659,9 @@ impl MixerQueue {
             calls: AtomicU64::new(0),
             silence_ms: AtomicU64::new(0),
             refused: AtomicBool::new(false),
+            rested: AtomicBool::new(false),
         });
-        let device = match Device::open(api, rate, channels, &state, false) {
+        let device = match Device::open(api, rate, channels, &state, false, resting) {
             Ok(device) => Some(device),
             Err(e) if kept && rate != 0 && channels != 0 => {
                 tracing::warn!(error = %e, "no audio device yet: sound is mixed and dropped until there is one (BAREMETAL_SOUND_CALLS)");
@@ -657,15 +692,34 @@ impl MixerQueue {
         if !sound_calls::session(asked) {
             return Err(io::Error::other("the audio session is not active"));
         }
-        let device = Device::open(self.api, self.rate, self.channels, &self.state, true)?;
+        let resting = sound_calls::rests();
+        let device = Device::open(self.api, self.rate, self.channels, &self.state, true, resting)?;
         self.state.silence_ms.store(0, Ordering::Relaxed);
-        let old = lock_unpoisoned(&self.device).replace(device);
+        let mut mine = lock_unpoisoned(&self.device);
+        let old = mine.replace(device);
+        // Whoever pauses or starts the devices says so before it locks this one.
+        let rests = sound_calls::rests();
+        if let (true, Some(new)) = (rests != resting, &*mine) {
+            // Should it not start, the keeper sees that it does not call.
+            let _ = new.rest(rests);
+        }
+        drop(mine);
         if let Some(old) = &old {
             // SAFETY: freed by the drop below. Should iOS start it once more, it asks for nothing.
             unsafe { (*old.ctx).closing.store(true, Ordering::Release) };
         }
         self.state.refused.store(false, Ordering::Release);
         Ok(old)
+    }
+
+    /// Pauses the device, or starts it again. A device that is not there is the keeper's to open.
+    fn rest(&self, on: bool) -> OSStatus {
+        lock_unpoisoned(&self.device).as_ref().map_or(0, |device| {
+            if !on {
+                self.state.rested.store(true, Ordering::Release);
+            }
+            device.rest(on)
+        })
     }
 
     fn attach(self: &Arc<Self>, render: Render) -> CoreAudio {
@@ -700,6 +754,9 @@ fn keep(queue: &Weak<MixerQueue>, there: bool) {
         return;
     };
     let mut keeper = Keeper::new(Instant::now(), there, sound_calls::aside());
+    if sound_calls::rests() {
+        keeper.told(Instant::now(), Told::Rests);
+    }
     let samples = (quantum_frames(rate) * channels) as usize;
     let (mut out, mut scratch) = (vec![0.0f32; samples], vec![0.0f32; samples]);
     let mut snap: Vec<Arc<Slot>> = Vec::with_capacity(8);
@@ -778,7 +835,26 @@ impl Hub {
             api,
             kept,
             queues: Mutex::new(BTreeMap::new()),
+            resting: AtomicBool::new(false),
         }
+    }
+
+    /// Pauses every queue, or starts it again; how many did not start.
+    fn rest(&self, on: bool) -> usize {
+        if self.kept {
+            sound_calls::told(if on { Told::Rests } else { Told::GoesOn });
+        }
+        let queues = lock_unpoisoned(&self.queues);
+        self.resting.store(on, Ordering::Release);
+        let mut refused = 0;
+        for (key, q) in queues.iter().filter(|(_, q)| !q.state.failed.load(Ordering::Acquire)) {
+            let status = q.rest(on);
+            if status != 0 {
+                tracing::warn!(status, rate = key.0, channels = key.1, on, "audio: a queue did not follow the app's rest");
+                refused += usize::from(!on);
+            }
+        }
+        refused
     }
 
     fn open(&self, rate: u32, channels: u32, render: Render) -> Result<CoreAudio, (io::Error, Render)> {
@@ -790,7 +866,8 @@ impl Hub {
         {
             return Ok(existing.attach(render));
         }
-        let created = match MixerQueue::open(self.api, rate, channels, self.kept) {
+        let resting = self.resting.load(Ordering::Acquire);
+        let created = match MixerQueue::open(self.api, rate, channels, self.kept, resting) {
             Ok(q) => q,
             Err(e) => return Err((e, render)),
         };
@@ -803,6 +880,11 @@ impl Hub {
             Some(winner) => winner,
             None => {
                 queues.insert(key, created.clone());
+                // The app came back, or went, while this one was made.
+                let rests = self.resting.load(Ordering::Acquire);
+                if resting != rests {
+                    created.rest(rests);
+                }
                 created
             }
         };
@@ -947,6 +1029,7 @@ mod tests {
         next_handle: usize,
         new_calls: usize,
         start_calls: usize,
+        pause_calls: usize,
         stop_calls: usize,
         dispose_calls: Vec<usize>,
         fail_starts_left: usize,
@@ -965,6 +1048,7 @@ mod tests {
         next_handle: 0x1000,
         new_calls: 0,
         start_calls: 0,
+        pause_calls: 0,
         stop_calls: 0,
         dispose_calls: Vec::new(),
         fail_starts_left: 0,
@@ -985,6 +1069,7 @@ mod tests {
             self.next_handle = 0x1000;
             self.new_calls = 0;
             self.start_calls = 0;
+            self.pause_calls = 0;
             self.stop_calls = 0;
             self.dispose_calls.clear();
             self.fail_starts_left = 0;
@@ -1058,6 +1143,11 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn mock_pause(_queue: AudioQueueRef) -> OSStatus {
+        lock_unpoisoned(&MOCK).pause_calls += 1;
+        0
+    }
+
     unsafe extern "C" fn mock_stop(_queue: AudioQueueRef, _immediate: u8) -> OSStatus {
         lock_unpoisoned(&MOCK).stop_calls += 1;
         0
@@ -1079,6 +1169,7 @@ mod tests {
         allocate_buffer: mock_alloc_buf,
         enqueue_buffer: mock_enqueue,
         start: mock_start,
+        pause: mock_pause,
         stop: mock_stop,
         dispose: mock_dispose,
         retry_delay: Duration::ZERO,
@@ -1190,7 +1281,7 @@ mod tests {
     /// is over, and then its sound goes on on a new device.
     #[test]
     fn a_call_takes_the_device_and_the_title_goes_on() {
-        use crate::modules::sound_calls::{Told, told};
+        use crate::modules::sound_calls::told;
         let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
         lock_unpoisoned(&MOCK).reset();
         let hub = Hub::new(MOCK_API, true);
@@ -1256,6 +1347,58 @@ mod tests {
         play(100);
         assert!(pump_once().iter().all(|&s| s == 0.5));
         assert!(asked.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_resting_app_pauses_its_queues_and_starts_what_was_opened_meanwhile() {
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API, false);
+        let _stereo = hub.open(48_000, 2, Box::new(|_| {})).ok().unwrap();
+        assert_eq!(hub.rest(true), 0);
+        let calls = || {
+            let m = lock_unpoisoned(&MOCK);
+            (m.pause_calls, m.start_calls, m.new_calls)
+        };
+        assert_eq!(calls(), (1, 1, 1));
+        // The system would refuse a start now: the new queue waits for the end of the rest.
+        lock_unpoisoned(&MOCK).fail_starts_left = 1;
+        let _surround = hub.open(48_000, 6, Box::new(|_| {})).ok().expect("not left on the silent clock");
+        assert_eq!(calls(), (1, 1, 2));
+        // The first attempt after a call can be too early: one queue refuses, and the caller asks again.
+        assert_eq!(hub.rest(false), 1);
+        assert_eq!(hub.rest(false), 0);
+        assert_eq!(calls(), (1, 5, 2));
+    }
+
+    /// A paused device calls nobody. That is no device gone: the title's sound stands with it, none is opened in its
+    /// place, and what was not played is no halt to be made up for. One that ends meanwhile is replaced afterwards.
+    #[test]
+    fn a_device_paused_by_the_app_is_not_taken_for_one_that_is_gone() {
+        let _guard = lock_unpoisoned(&MOCK_TEST_LOCK);
+        lock_unpoisoned(&MOCK).reset();
+        let hub = Hub::new(MOCK_API, true);
+        let (stream, asked, _) = kept_stream(&hub);
+        play(300);
+        assert_eq!(hub.rest(true), 0);
+        let before = asked.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1_800));
+        assert_eq!(asked.load(Ordering::Relaxed), before, "the title was asked for sound while the app rests");
+        assert_eq!(lock_unpoisoned(&MOCK).new_calls, 1, "a device was opened while the app rests");
+        assert_eq!(hub.rest(false), 0);
+        for _ in 0..12 {
+            assert!(pump_once().iter().all(|&s| s == 0.5), "silence for time that nobody missed");
+        }
+        play(600);
+        assert_eq!(lock_unpoisoned(&MOCK).new_calls, 1, "the device that goes on was taken for one that is gone");
+
+        // It does not call any more after the next rest: another one comes.
+        hub.rest(true);
+        hub.rest(false);
+        until("no other device", || !lock_unpoisoned(&MOCK).dispose_calls.is_empty());
+        assert_eq!(lock_unpoisoned(&MOCK).new_calls, 2);
+        drop((stream, hub));
+        until("the last device was kept", || lock_unpoisoned(&MOCK).dispose_calls.len() == 2);
     }
 
     fn pump_once() -> Vec<f32> {

@@ -1500,6 +1500,109 @@ mod tests {
         assert_eq!(MISSED_BY_NOBODY.load(Relaxed), 0);
     }
 
+    /// All that is done for the phone's decoder at once, over a long random run of sounds that begin, loop, are reset and
+    /// are stopped with a packet waiting: each packet is, bit for bit, what a decoder without any of it makes of it.
+    #[test]
+    fn a_long_random_run_of_sounds_is_what_the_plain_decoder_makes_of_it() {
+        const STREAMS: usize = 6;
+        const PLACE: usize = 0x1000;
+        let packets: Vec<Vec<u8>> = (0..12).map(|i| tone_packet(211.0 + 137.3 * i as f32).to_vec()).collect();
+        let run = |lean: Lean, seed: u64| -> (Vec<Option<Vec<u32>>>, u32) {
+            let (handle, base) = connected(STREAMS as u32, 2, lean);
+            for (i, p) in packets.iter().enumerate() {
+                // SAFETY: inside the connection memory, each packet in its own place.
+                unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), base.wrapping_add(i * PLACE), p.len()) };
+            }
+            let packet = |stream: usize, i: usize| Process {
+                id: id(PROCESS, stream as u32),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: packets[i].len() as u32,
+                input: base.wrapping_add(i * PLACE),
+                output_length: 960 * 4,
+                output: base.wrapping_add(0x20000 + stream * 0x2000),
+            };
+            let give = |command: *const CommandId| assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
+            let only = |kind, stream: usize| {
+                // SAFETY: a connection from `XApuConnect`.
+                let connection = unsafe { &*handle };
+                let job = if kind == RESET { Command::Reset } else { Command::Deactivate };
+                file(&mut lock(connection), 2, id(kind, stream as u32), job, Instant::now()).unwrap();
+                connection.shared.work.notify_one();
+            };
+            let mut seed = seed;
+            let mut random = move |below: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 9) as usize % below
+            };
+            // The title's sounds, and which one each stream plays, and how far it is.
+            let sounds: Vec<Vec<usize>> = (0..8).map(|_| (0..2 + random(5)).map(|_| random(12)).collect()).collect();
+            let mut playing = [None::<(usize, usize)>; STREAMS];
+            let (mut heard, mut left_out) = (Vec::new(), 0);
+            for _ in 0..1500 {
+                let s = random(STREAMS);
+                let Some((sound, at)) = playing[s] else {
+                    let begin = activation(s as u32);
+                    give((&raw const begin).cast());
+                    assert_eq!({ result_of(handle).error }, S_OK);
+                    playing[s] = Some((random(sounds.len()), 0));
+                    continue;
+                };
+                match random(16) {
+                    0 => {
+                        only(RESET, s);
+                        assert_eq!({ result_of(handle).error }, S_OK);
+                        playing[s] = Some((sound, 0));
+                    }
+                    1 => {
+                        only(DEACTIVATE, s);
+                        assert_eq!({ result_of(handle).error }, S_OK);
+                        playing[s] = None;
+                    }
+                    2 => {
+                        // Stopped with a packet waiting: nobody hears that one.
+                        let waits = packet(s, sounds[sound][at]);
+                        give((&raw const waits).cast());
+                        only(DEACTIVATE, s);
+                        let last = result_of(handle);
+                        assert_eq!((last.id.kind, last.error), (PROCESS, S_OK));
+                        left_out += u32::from({ last.frames } == 0);
+                        assert_eq!({ result_of(handle).id.kind }, DEACTIVATE);
+                        playing[s] = None;
+                        heard.push(None);
+                    }
+                    _ => {
+                        let next = packet(s, sounds[sound][at]);
+                        give((&raw const next).cast());
+                        let result = result_of(handle);
+                        assert_eq!((result.error, { result.frames }), (S_OK, 960));
+                        // SAFETY: 960 mono frames inside the connection memory.
+                        heard.push(Some(unsafe { std::slice::from_raw_parts(base.wrapping_add(0x20000 + s * 0x2000).cast::<u32>(), 960) }.to_vec()));
+                        playing[s] = Some((sound, (at + 1) % sounds[sound].len()));
+                    }
+                }
+            }
+            assert_eq!(XApuDisconnect(handle), S_OK);
+            (heard, left_out)
+        };
+        for seed in 1..=6u64 {
+            let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let (plain, none) = run(Lean::default(), seed);
+            assert_eq!(none, 0);
+            // A store of 24 MB, as on the phone, and one so small that it gives up sounds all the time.
+            for store_mb in [24, 1] {
+                let (lean, _) = run(Lean { skip_stopped: true, repeats: true, take_over: true, store_mb }, seed);
+                let other = plain.iter().zip(&lean).position(|(a, b)| a != b);
+                assert_eq!((plain.len(), other), (lean.len(), None), "seed {seed:#x}, store of {store_mb} MB");
+            }
+        }
+        assert_eq!(MISSED_BY_NOBODY.load(Relaxed), 0);
+    }
+
     /// What a connection of so many streams shares before its first command.
     fn idle(streams: usize, take_over: bool) -> State {
         State { streams, queued: vec![0; streams], results: VecDeque::new(), first: 0, commands_waiting: VecDeque::new(), commands: 0, dequeued: 0, refused: 0, stopping: vec![0; streams], take_over, over: 0, closing: false }

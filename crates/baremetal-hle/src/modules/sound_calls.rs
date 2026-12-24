@@ -36,6 +36,11 @@ pub enum Told {
     Lost,
     /// They started again: every queue made before is dead.
     Reset,
+    /// The app itself paused its devices, under a menu of its own or in a call: that they do not call back is wanted,
+    /// and the title's sound stands with them.
+    Rests,
+    /// It started them again.
+    GoesOn,
 }
 
 impl Told {
@@ -106,6 +111,8 @@ pub(crate) struct Keeper {
     /// An interruption is on, since then.
     held: Option<Instant>,
     aside: bool,
+    /// The app paused the device itself.
+    rests: bool,
     told: Option<Instant>,
     asked: bool,
     /// Somebody opens the device now, seen for so long; so many never came back; the device was lost again meanwhile.
@@ -130,6 +137,7 @@ impl Keeper {
             dead: !there,
             held: None,
             aside,
+            rests: false,
             told: None,
             asked: true,
             opening: None,
@@ -173,6 +181,21 @@ impl Keeper {
                 }
                 return;
             }
+            Told::Rests => {
+                self.rests = true;
+                return;
+            }
+            // The app asks again and again until each device has started.
+            Told::GoesOn if !self.rests => return,
+            Told::GoesOn => {
+                (self.rests, self.looked) = (false, now);
+                // One that was only paused gets its time to call back.
+                if self.gone.is_none() && !self.dead {
+                    (self.held, self.asked, self.tries) = (None, true, 0);
+                    (self.settling, self.next) = (true, now + SETTLE);
+                    return;
+                }
+            }
             Told::Ended | Told::Route => {}
         }
         (self.held, self.asked) = (None, true);
@@ -199,6 +222,10 @@ impl Keeper {
     pub(crate) fn look(&mut self, now: Instant, calls: u64, silence: Duration) -> Plan {
         let since = now.saturating_duration_since(self.looked);
         self.looked = now;
+        if self.rests {
+            (self.calls, self.quiet, self.wait) = (calls, Duration::ZERO, LOOK);
+            return Plan { stand_in: false, open: None, wait: LOOK };
+        }
         let near = self
             .told
             .is_some_and(|t| now.saturating_duration_since(t) < NEAR);
@@ -284,6 +311,7 @@ pub(crate) struct Desk {
 
 static DESKS: Mutex<Vec<Weak<Desk>>> = Mutex::new(Vec::new());
 static ASIDE: AtomicBool = AtomicBool::new(false);
+static RESTS: AtomicBool = AtomicBool::new(false);
 static SESSION: OnceLock<fn(bool) -> bool> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -327,6 +355,8 @@ pub fn told(what: Told) {
     match what {
         Told::Aside => ASIDE.store(true, Ordering::Release),
         Told::Front => ASIDE.store(false, Ordering::Release),
+        Told::Rests => RESTS.store(true, Ordering::Release),
+        Told::GoesOn => RESTS.store(false, Ordering::Release),
         _ => {}
     }
     let mut desks = lock(&DESKS);
@@ -340,6 +370,11 @@ pub fn told(what: Told) {
 
 pub(crate) fn aside() -> bool {
     ASIDE.load(Ordering::Acquire)
+}
+
+/// Whether the app paused its devices itself: one opened now is not to be heard.
+pub(crate) fn rests() -> bool {
+    RESTS.load(Ordering::Acquire)
 }
 
 /// How the app makes its audio session active again before a device is opened: called with `false` for a mere try,
@@ -504,6 +539,37 @@ mod tests {
         b.opens = true;
         b.run(10_000);
         assert!(b.plays && b.tried.len() == 4);
+    }
+
+    /// The app's own menu, and a call that begins under it.
+    #[test]
+    fn an_app_that_rests_asks_for_no_sound_and_no_device() {
+        let mut b = Bench::new();
+        b.run(2_000);
+        for call in [false, true] {
+            b.tell(Told::Rests);
+            b.plays = false;
+            b.run(500);
+            if call {
+                b.opens = false;
+                b.tell(Told::Interrupted);
+                b.run(30_000);
+                b.tell(Told::Ended);
+                b.opens = true;
+            }
+            b.run(30_000);
+            assert_eq!((b.thrown, b.tried.len()), (0, 0), "call: {call}");
+            b.tell(Told::GoesOn);
+            // Paused, it starts a little later; after a call it is gone for good.
+            b.ready = (!call).then(|| b.now + Duration::from_millis(300));
+            b.run(5_000);
+            assert!(b.plays && b.tried.len() == usize::from(call), "call: {call}, {:?}", b.tried);
+        }
+        assert!(b.tried[0].1 && b.thrown <= 700, "{:?}, {} ms thrown away", b.tried, b.thrown);
+        // Asked again while it plays, it says nothing new.
+        b.tell(Told::GoesOn);
+        b.run(5_000);
+        assert_eq!(b.tried.len(), 1);
     }
 
     /// The app comes back and its device does not, and nobody says anything about its sound.

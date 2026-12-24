@@ -198,6 +198,11 @@ impl Halts {
         }
     }
 
+    /// The app paused the device itself and starts it again: its time stood, and nothing was missed.
+    pub(crate) fn paused(&mut self) {
+        self.last = None;
+    }
+
     /// The device did not take the long silence: nothing is made up.
     pub(crate) fn refused(&mut self) {
         (self.out, self.till) = (None, None);
