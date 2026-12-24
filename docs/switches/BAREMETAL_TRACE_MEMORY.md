@@ -4,11 +4,11 @@ Logs what the host's memory holds, by kind, every few seconds.
 
 ## Default
 
-Unset: off.
+Unset: off, on a phone too. (Until 25 December 2026 the phone's defaults filled in 10 when the settings file had no line for it.)
 
 ## Values
 
-`<seconds>` between samples. `0` or a value that is not a number means 10.
+`<seconds>` between samples. `0` and anything that is not a number (`off`, `unset`, an empty value) are off.
 
 ## What it logs
 
@@ -42,7 +42,7 @@ The Metal initialization log gives the residency mode for the run. For a warm co
 
 An M3 Pro, 18 GB (Series S, headless, 1 December, world from about 120 s): the title's pools were 7.7 GB, 97% of it shown, so they hold no slack to give back; the title's C runtime heap stayed near 0; the view table grew by about 10,000 entries a second (1.8 million after 4 minutes, 1.33 million of them views of memory with only 66,000 distinct descriptions once the address is left out), which is #668.
 
-The trace itself adds the cost of its walks once per sample; not measured.
+Each sample stops the submit thread with the title lock held. On an iPhone 17 Pro Max in town: 1.0 to 1.3 s a sample, so 10 to 12 percent of the time with `10` (recordings of build 0050, 25 December 2026). Leave it off when measuring speed or listening for sound drop-outs. With the trace on, the `pool pages under sampled textures only` line is a walk through every texture too (45 ms in one piece); it is made with the period of the trace now, before it was made every 256 submissions whatever the period.
 
 ## Origin
 

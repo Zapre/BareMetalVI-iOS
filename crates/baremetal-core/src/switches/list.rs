@@ -434,6 +434,8 @@ super::switches! {
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
+    KEPT_WORK: Bool = "on", Gpu, KillSwitch, UnlessZero,
+        "Work not done in every picture (tiles, ground pages) finds its textures whole and read again; 0: known tiles only";
     LAST_VALUE_WRITE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: runs each value write (the title's GPU markers), also those a later one of its submission writes over";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -767,7 +769,7 @@ super::switches! {
     TRACE_KIT: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each console kit feature the title uses that the host does not handle";
     TRACE_MEMORY: Int = "unset", Gpu, Diagnostic, Value,
-        "Seconds between memory-by-kind log lines; 0 or a non-number means 10";
+        "Seconds between memory-by-kind log lines; each stops the game for about a second; 0 or a non-number is off";
     TRACE_MESH_COUNTS: Bool = "off", Gpu, Diagnostic, Set,
         "Logs mesh dispatch group counts and count-buffer values read from title memory, with a tally";
     TRACE_MISSING: Int = "unset", Gpu, Diagnostic, Value,

@@ -912,6 +912,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         #[cfg(target_vendor = "apple")]
         self.keep_heap_draw_sources(segments.iter().map(|(l, _)| l));
+        #[cfg(any(test, target_vendor = "apple"))]
+        if let Some(mut work) = self.kept_work() {
+            segments.iter().for_each(|(l, _)| work.visit_list(self, l));
+            self.keep_work(work);
+        }
         self.sync_dirty();
         self.submit_synced(queue, segments);
         self.let_named_go(named);

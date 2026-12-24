@@ -354,7 +354,7 @@ fn union_bytes_counts_overlapping_and_repeated_ranges_once() {
 pub(super) fn retained_read(full: usize, retained: usize, fresh: bool) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| super::memory_period().is_some()) {
+    if !*ENABLED.get_or_init(|| baremetal_core::trace_counters::memory_trace_period().is_some()) {
         return;
     }
     static JOBS: AtomicU64 = AtomicU64::new(0);

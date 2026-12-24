@@ -226,6 +226,8 @@ pub(super) struct Memo {
     found: Vec<(usize, u32)>,
     records: HashMap<(u64, u64), (u64, u64)>,
     tables: Tables,
+    /// The scan is a second look at work another one saw ([`Memo::forget`]).
+    pub(super) again: bool,
     /// What was found in the last tables, by what they hold.
     lists: VecDeque<(u64, Vec<(usize, u32)>)>,
     /// Those named since the last call of [`Self::take_layers`], by heap.
@@ -235,6 +237,13 @@ pub(super) struct Memo {
 }
 
 impl Memo {
+    /// Every material and record is named again when it is met.
+    pub(super) fn forget(&mut self) {
+        self.again = true;
+        self.named.clear();
+        self.records.clear();
+    }
+
     /// A scan begins.
     pub(super) fn new_scan(&mut self) {
         self.alone.clear();
@@ -281,7 +290,7 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
     if memo.records.len() > 1 << 10 {
         memo.records.clear();
     }
-    let Memo { values, named, found: textures, records, tables, alone, lists, layers } = memo;
+    let Memo { values, named, found: textures, records, tables, alone, lists, layers, .. } = memo;
     textures.clear();
     for (w, of_records) in of(b) {
         let mut at = 0;

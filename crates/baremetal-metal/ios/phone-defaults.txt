@@ -3,7 +3,7 @@
 # read from the environment, once, at their first use). A value the user sets wins.
 #
 # These are proposals from the switch list (docs/switches.md), not measurements: no run has been
-# traced on a phone yet. BAREMETAL_TRACE_MEMORY is on so that the first runs say where memory goes.
+# traced on a phone yet. No diagnostic switch is on here (a test keeps it so).
 
 # No shader converter on iOS: libraries come from the cache a PC made (examples/prebake.rs), in
 # the app's Documents/library-cache (writable: misses are noted under its missing/ folder).
@@ -32,10 +32,9 @@ BAREMETAL_METAL_TEXTURE_BUDGET_MB=1024
 BAREMETAL_TEXTURE_DROP_TOP_MIP=2
 BAREMETAL_COLD_HEAP_EVICT=1
 
-# Memory by kind every ten seconds, in the log: texture copies, buffers, the title's pools,
-# views, shader containers held and the texture budget (docs/switches.md, BAREMETAL_TRACE_MEMORY).
-# Read against the boot's milestones, this is the backend's own account from the first build on.
-BAREMETAL_TRACE_MEMORY=10
+# Memory by kind in the log (docs/switches.md, BAREMETAL_TRACE_MEMORY=<seconds>) is off. It was on
+# here with 10: whenever the settings file had no line of its own, the submit thread stood still for
+# about 1.1 s every 10 s (25 December 2026, build 0050). Set it in the settings file for a test.
 
 # Residency sets (BAREMETAL_METAL_RESIDENCY_SETS) stay unset for the first boots: the backend then
 # names what each encoder uses ("useResource per encoder"), the path every Mac of 16 GB or less

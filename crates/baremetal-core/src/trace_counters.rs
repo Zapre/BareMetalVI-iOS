@@ -8,6 +8,35 @@ use std::sync::atomic::{AtomicI64, AtomicU64};
 /// is on.
 pub static TITLE_CRT_HEAP: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
 
+/// `BAREMETAL_TRACE_MEMORY=<seconds>`: the time between two memory reports, `None` when there are
+/// none. Each holds the title lock on the submit thread for about a second on a phone, so every
+/// place that asks for the trace asks here and `0` is off for all of them. Read once.
+pub fn memory_trace_period() -> Option<std::time::Duration> {
+    static PERIOD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| memory_period_of(std::env::var("BAREMETAL_TRACE_MEMORY").ok().as_deref()))
+}
+
+/// Only a number of seconds above 0 turns it on. (A value that is not a number meant 10 seconds, so `off`, an
+/// empty value, or `unset` where the iPhone app has not taken it out turned on what they were to turn off.)
+fn memory_period_of(value: Option<&str>) -> Option<std::time::Duration> {
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_number_of_seconds_turns_the_memory_report_on() {
+    let seconds = |v| memory_period_of(v).map(|p| p.as_secs());
+    assert_eq!(seconds(None), None);
+    assert_eq!(seconds(Some("0")), None, "0 used to mean every 10 seconds");
+    assert_eq!(seconds(Some(" 0 ")), None);
+    assert_eq!(seconds(Some("10")), Some(10));
+    assert_eq!(seconds(Some("86400")), Some(86400));
+    for off in ["", "off", "unset", "false", "x", "-1"] {
+        assert_eq!(seconds(Some(off)), None, "{off:?} used to mean every 10 seconds");
+    }
+}
+
 /// Calls to unimplemented imports that returned 0 (`--unimplemented zero`, `baremetal-hle`'s
 /// unserved-import thunk), for `baremetal-gpu`'s "dropped or zeroed work so far" line (#17).
 pub static UNIMPLEMENTED_ZEROS: AtomicU64 = AtomicU64::new(0);

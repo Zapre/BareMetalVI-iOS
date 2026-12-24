@@ -50,7 +50,7 @@ fn blocks(at: usize, len: usize) -> std::ops::RangeInclusive<usize> {
 
 /// Whether a texture with a copy may share a block with `[at, at + len)`.
 #[cfg(any(target_vendor = "apple", test))]
-fn textured(at: usize, len: usize) -> bool {
+pub(super) fn textured(at: usize, len: usize) -> bool {
     let near = |b: usize| TEXTURED[b % BLOCKS / 64].load(Relaxed) & (1 << (b % 64)) != 0;
     len > 0 && (len >= BLOCKS << BLOCK_BITS || blocks(at, len).any(near))
 }
@@ -324,7 +324,7 @@ pub(in crate::native) struct Marks {
     pub(super) refused_longest: u64,
     /// Trimmed textures whose finer levels were written or mapped since the last sync.
     pub(super) finer: Vec<usize>,
-    scratch: Vec<u8>,
+    pub(super) scratch: Vec<u8>,
 }
 
 impl Marks {
@@ -635,7 +635,13 @@ fn follows<B: ResourceBackend>(t: &Tracked<B>) -> bool {
 
 /// Whether the bytes `t` is read from are those it was read from; `None` when some are not mapped
 /// that were then.
-fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+pub(super) fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+    let now = now(pools, t, scratch)?;
+    Some(if t.sync_size() <= LOOK_WHOLE { t.last == Some(now) } else { t.probe == Some(now) })
+}
+
+/// A number of the bytes `t` is read from: of samples, past [`LOOK_WHOLE`]. `None` as for [`same`].
+pub(super) fn now<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec<u8>) -> Option<Hash> {
     let (at, size) = (t.info.memory as usize, t.sync_size());
     if pools.any_mapped(at as u64, t.info.size as u64) {
         let mapped = pools.mapped_len(at, size);
@@ -644,8 +650,7 @@ fn same<B: ResourceBackend>(pools: &PoolTable, t: &Tracked<B>, scratch: &mut Vec
         }
     }
     let whole = size <= LOOK_WHOLE;
-    let now: Hash = probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch);
-    Some(if whole { t.last == Some(now) } else { t.probe == Some(now) })
+    Some(probe_hash(Some(pools), at, size, Some(&t.info.layout), whole, t.partial, scratch))
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
@@ -721,7 +726,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Something happened to these title bytes (sorted, apart).
-    fn touched(&mut self, ranges: &[(usize, usize)], why: Suspect) {
+    pub(super) fn touched(&mut self, ranges: &[(usize, usize)], why: Suspect) {
         let mut over = Vec::new();
         self.marks.index.over_all(ranges, &mut over);
         for (key, lo, hi) in over {

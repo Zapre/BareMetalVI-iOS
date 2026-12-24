@@ -420,6 +420,19 @@ mod tests {
         }
     }
 
+    /// What `baremetal-metal/ios/phone-defaults.txt` sets is set in every phone run whose settings file
+    /// has no line for it, so a trace there costs time in play and nobody asked for it.
+    #[test]
+    fn the_phone_defaults_turn_no_diagnostic_on() {
+        let text = include_str!("../../../baremetal-metal/ios/phone-defaults.txt");
+        let (pairs, unread) = crate::sandbox::parse_env_file(text);
+        assert!(!pairs.is_empty() && unread.is_empty(), "{unread:?}");
+        for (name, value) in pairs {
+            let Some(s) = ALL.iter().find(|s| s.name == name) else { panic!("{name} is no switch") };
+            assert!(s.status != Status::Diagnostic, "{name}={value}: a diagnostic belongs in the settings file of a test");
+        }
+    }
+
     #[test]
     fn switch_on_reads_once_per_site() {
         const ONCE: Switch = Switch {
