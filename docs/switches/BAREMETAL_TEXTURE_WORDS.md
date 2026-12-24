@@ -25,7 +25,7 @@ material are named every 8 submissions, not at each draw. Submissions prepared o
 None on a phone yet. In the 566 pixel programs a phone's log named, 2,258 sampled indices were followed before; this follows
 1,602 more in 179 programs (chains of the people's programs, of layered materials and of cars). 5,005 samples in 357 programs
 are still not followed; those looked at pick a record by a number from a list of the picture's tiles with a stride that is
-itself read. On the PC a draw with such a chain takes 0.6 microseconds more in the scan.
+itself read, of which [`BAREMETAL_TEXTURE_RECORDS`](BAREMETAL_TEXTURE_RECORDS.md) follows a part. On the PC a draw with such a chain takes 0.6 microseconds more in the scan.
 
 ## Added by
 

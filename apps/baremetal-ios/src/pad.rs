@@ -241,14 +241,14 @@ fn note_input(s: &ControllerSnapshot) {
     }
 }
 
-/// With `BAREMETAL_TRACE_PLACE` or `BAREMETAL_TRACE_BLACK`: both sticks pressed in for a second write the owner's mark into the log
+/// With `BAREMETAL_TRACE_PLACE`, `BAREMETAL_TRACE_BLACK` or `BAREMETAL_TRACE_GROUND`: both sticks pressed in for a second write the owner's mark into the log
 /// (`crate::mark`), one line for each such hold, free of the limits of [`note_input`]. The title sees the
 /// sticks as always.
 fn note_mark(s: &ControllerSnapshot) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static MARK: std::sync::Mutex<(crate::mark::Mark, Option<std::time::Instant>)> =
         std::sync::Mutex::new((crate::mark::Mark::new(), None));
-    if !*ON.get_or_init(|| baremetal_core::switches::TRACE_PLACE.on() || baremetal_core::switches::TRACE_BLACK.var().is_ok_and(|v| v != "0")) {
+    if !*ON.get_or_init(|| baremetal_core::switches::TRACE_PLACE.on() || baremetal_core::switches::TRACE_GROUND.on() || baremetal_core::switches::TRACE_BLACK.var().is_ok_and(|v| v != "0")) {
         return;
     }
     let Ok(mut mark) = MARK.lock() else {

@@ -676,6 +676,8 @@ super::switches! {
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
     TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone";
+    TEXTURE_RECORDS: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, prepares the textures of a table's records a pixel picks from (layers of the ground); 0 does not", requires TEXTURE_WORDS;
     TEXTURE_REFUSED_WAIT: Int = "512", Gpu, Experimental, Value,
         "Submissions a texture that lost pages waits at most between reads that are refused (with TEXTURE_MARKS); 0: none";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
@@ -740,6 +742,8 @@ super::switches! {
         "Logs each DXGI format the title uses that the native host does not map, once, with use counts";
     TRACE_FREED: Bool = "off", Gpu, Diagnostic, SetNotZero,
         "Logs host and GPU uses of title memory that the title's allocator has freed";
+    TRACE_GROUND: Bool = "off", Gpu, Diagnostic, SetNotZero,
+        "Names layers of the ground that were missing or old when its pages were composed, before and after the scan";
     TRACE_HEAP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hashes, plus all, +all or 1 for a 15-frame scan summary; logs bindless heap state";
     TRACE_HEAP_SET: Int = "unset", Gpu, Diagnostic, Value,

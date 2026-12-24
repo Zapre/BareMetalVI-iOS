@@ -47,6 +47,8 @@ pub(crate) mod black;
 #[cfg(any(test, target_vendor = "apple"))]
 mod cloth;
 mod emptied;
+#[cfg(any(test, target_vendor = "apple"))]
+mod ground;
 mod words;
 #[cfg(test)]
 mod scan_tests;
@@ -1885,7 +1887,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
         if prepare && words::on() {
             let once = fast && !probe_only && deps.is_none();
-            words::name(&title.host, memory, b, heap_start, roots.clone(), far_words, once.then_some(title.sync_serial), |read| {
+            words::name(&title.host, memory, b, heap, roots.clone(), far_words, once.then_some(title.sync_serial), |read| {
                 let Some(d) = deps.as_mut() else { return };
                 match read {
                     words::Read::Record(table, entry, record) if seen_dep_records.insert((table.start, entry, entry + 1)) => {
@@ -1901,6 +1903,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     entry.1.push(index);
                 }
             });
+            #[cfg(any(test, target_vendor = "apple"))]
+            if ground::on() {
+                title.ground_before(memory, heap, far_words.layers());
+            }
         }
         let hash_mode = deps.as_ref().map_or(HeldHashMode::Legacy, |d| d.hash_mode);
         let has_bufs = bufs.is_some();
@@ -3953,10 +3959,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 static SCAN_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the lists that ran are kept for the traces that read them: that of heap draws, and those
-/// of cloth and of black surfaces, which run alone too ([`heap_draw_trace_spec`] says what the first
+/// of cloth, of black surfaces and of the ground's layers, which run alone too ([`heap_draw_trace_spec`] says what the first
 /// changes beside).
 pub(crate) fn tracing_heap_draws() -> bool {
-    heap_draw_trace_spec().is_some() || cloth::on() || black::on()
+    heap_draw_trace_spec().is_some() || cloth::on() || black::on() || ground::on()
 }
 
 pub(in crate::native) fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {
