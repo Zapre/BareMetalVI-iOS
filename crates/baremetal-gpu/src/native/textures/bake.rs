@@ -3903,8 +3903,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
 static SCAN_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the lists that ran are kept for the traces that read them: that of heap draws, and that
+/// of cloth, which runs alone too ([`heap_draw_trace_spec`] says what the first changes beside).
 pub(crate) fn tracing_heap_draws() -> bool {
-    heap_draw_trace_spec().is_some()
+    heap_draw_trace_spec().is_some() || cloth::on()
 }
 
 pub(in crate::native) fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {

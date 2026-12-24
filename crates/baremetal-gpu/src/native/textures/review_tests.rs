@@ -486,6 +486,7 @@ fn a_texture_the_title_goes_on_drawing_into_is_followed() {
 #[test]
 fn new_copies_beside_old_ones_are_bounded() {
     let mut s = Tables::new(true);
+    s.t.incoming.swap.on = false;
     let keys: Vec<usize> = (0..ENTRIES).map(|i| s.place_array(i, 0x20000 * (i + 1), 2).0).collect();
     s.submit(&keys);
     s.rest();

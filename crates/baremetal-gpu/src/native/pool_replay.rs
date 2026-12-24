@@ -258,6 +258,10 @@ pub(crate) struct Summary {
     /// found remapped as they were.
     pub derived_ranges: u64,
     pub same_remaps: u64,
+    /// What the policy's own line would say of the pages lookups found without a run, over the whole
+    /// replay (`RunsIdle::zeros`): its longest stretch counts from the sweep before the one that
+    /// found the mark, [`Self::longest_frames`] from the one before that.
+    pub zeros: String,
     pub first_capture_miss: Option<u64>,
 }
 
@@ -745,6 +749,7 @@ impl Replay {
         s.dropped_mib = s.dropped_bytes / MIB;
         s.longest_frames = all.iter().copied().max().unwrap_or(0);
         s.mean_frames = if all.is_empty() { 0 } else { all.iter().sum::<u64>() / all.len() as u64 };
+        s.zeros = self.idle.zeros(stream);
         (self.summary, self.rows)
     }
 }
@@ -789,6 +794,7 @@ pub(crate) fn table(header: &Header, records: &[Record], policies: &[Policy], ro
         }
         if rows {
             let _ = writeln!(out, "  ranges past a run's end by 200 frames: {:?}", s.straddles_by_frame);
+            let _ = writeln!(out, "  the policy's own line would say: {}", s.zeros);
         }
         if rows {
             for r in rs {

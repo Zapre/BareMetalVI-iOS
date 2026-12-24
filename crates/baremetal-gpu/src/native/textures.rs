@@ -1421,6 +1421,9 @@ pub struct Tracked<B: ResourceBackend> {
     parts: subresource::Record,
     /// Uploads of its memory so far.
     pub uploads: u64,
+    /// Those up to which it counts as made anew: the first, and later ones that gave it other contents
+    /// in place of a new copy (`swap.rs`). More say that the title writes it all the time.
+    first_uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
     /// and UAV textures that GPU passes may write, and for a sampled texture handed back to the
     /// CPU after the GPU wrote it: [`Title::follow_memory`], [`Title::cpu_wrote_texture`]). Clear
@@ -2400,6 +2403,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 last: None,
                 parts: Default::default(),
                 uploads: 0,
+                first_uploads: 1,
                 uploaded_mips,
                 hot_until: 0,
                 probe: None,
@@ -2831,7 +2835,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         { t.write_watch = Default::default(); }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.partial, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, false, 0, 0);
-        t.filled = Default::default();
+        (t.filled, t.first_uploads) = (Default::default(), 1);
         #[cfg(any(test, target_vendor = "apple"))]
         t.target_views.clear();
         let size = t.info.size as u64;
@@ -3861,7 +3865,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         { t.write_watch = Default::default(); }
         (t.last, t.probe, t.uploads, t.uploaded_mips) = (None, None, 0, 0);
         (t.hot_until, t.blank, t.sampled_sees_writes, t.unchanged_whole, t.skipped) = (0, false, false, 0, 0);
-        (t.partial, t.filled) = (dropped > floor, Default::default());
+        (t.partial, t.filled, t.first_uploads) = (dropped > floor, Default::default(), 1);
         #[cfg(any(test, target_vendor = "apple"))]
         t.target_views.clear();
         self.hot_keys.retain(|&k| k != key);
@@ -4296,6 +4300,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let pools = host.memory();
         flush_read_watch(&pools, read);
+        self.count_in_place();
         if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
@@ -4659,6 +4664,7 @@ impl Title<baremetal_metal::metal::Metal> {
             pending.cost.upload = pending.started.elapsed();
             pending.cost.log(shared.len());
         }
+        self.count_in_place();
     }
 }
 

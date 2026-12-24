@@ -12,6 +12,7 @@
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 //! * [`warm`]: pipeline descriptions kept across runs and made again early.
+//! * [`world_step`]: the longest step of the title's world in a frame that is really in force.
 
 pub mod autorelease;
 pub mod config;
@@ -33,6 +34,7 @@ pub mod title_pages;
 pub mod together;
 pub mod trace_counters;
 pub mod warm;
+pub mod world_step;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

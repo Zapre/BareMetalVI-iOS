@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use super::super::sun_hold::last_map;
-use super::table::{Item, Kind, Place, Rule, budget, parse, put};
+use super::table::{CASCADES, Item, Kind, Place, QUEUE_MASK, QUEUE_MASK_NOW, Rule, budget, parse, put};
 use super::turns::Turns;
 use super::{MIXER, PHASES, POOL_SIZE, POOL_USED};
 
@@ -501,10 +501,11 @@ impl Meters {
     }
 }
 
-/// The sun shadow cascades that `items` let the title draw, a bit each.
+/// The sun shadow cascades that `items` let the title draw, a bit each. Theirs is the item for their place: by its
+/// rule `queue_mask` would be taken for them, and with it at 0 the sun would go out to clear a map nobody asked for.
 fn cascades<'a>(mut items: impl Iterator<Item = &'a Item>) -> u64 {
     items
-        .find(|i| i.rule == Rule::Mask)
+        .find(|i| i.place == Place::Image(CASCADES))
         .and_then(|i| i.bits)
         .unwrap_or(!0)
         & 0xF
@@ -819,16 +820,27 @@ impl Holder {
     /// The title makes its frame's resources anew once this returns: the switches it makes targets by are its
     /// own again until the next frame's end.
     ///
+    /// So is `queue_mask`: some targets are made another way when their pass stays on the one queue (+0x5793e50),
+    /// and nobody has tried those, nor a pass on the second queue with them once the value is given back in play.
+    /// Made for two queues they serve both ways: so it was on the phone when the value came in play. The render
+    /// threads ask the copy of the word, and that is taken anew only as the next frame begins: it is the title's
+    /// own again too.
+    ///
     /// # Safety
     /// As [`Holder::frame`].
     pub(super) unsafe fn before_reset(&mut self) {
+        let queues = |h: &Held| h.item.place == Place::Image(QUEUE_MASK);
         for held in self
             .held
             .iter_mut()
-            .filter(|h| h.item.rule == Rule::Targets)
+            .filter(|h| h.item.rule == Rule::Targets || queues(h))
         {
             // SAFETY: a place of the image that was held before.
-            unsafe { held.give_back() };
+            let own = unsafe { held.give_back() };
+            if let Some(own) = own.filter(|_| queues(held)) {
+                // SAFETY: the word behind it, while no job records and the main thread waits.
+                unsafe { write(Kind::U32, self.base + QUEUE_MASK_NOW, own) };
+            }
         }
         self.forget_maps();
         // SAFETY: the caller's promise.
@@ -1843,6 +1855,103 @@ mod tests {
             line.contains("cascades=241, not 243 (the title's 245) [written by the title 1 times"),
             "{line}"
         );
+    }
+
+    /// `queue_mask` has the rule of the cascades and is none of them. It is held in the frame it comes in, with
+    /// the sun on and no shadow map waited for; beside a cascade that is left out each keeps its own, whichever
+    /// stands first; it only clears bits of the title's word, clears again what the title sets, and the title's
+    /// own comes back when it goes.
+    #[test]
+    fn the_queue_mask_only_clears_bits_and_no_shadow_map_is_cleared_for_it() {
+        let mut title = Title::new();
+        for own in ["sun_min=0.0005", "cascades=255", "queue_mask=0xDE4F"] {
+            title.set(own);
+        }
+        title.world(45, 0);
+        title.draw();
+        let mut h = holder(&mut title);
+        let own = "(the title's 56911)";
+        let line = frame(&mut h, Some("queue_mask=0"));
+        assert_eq!(line, Some(format!("1 held: queue_mask=0 {own}")));
+        for now in ["queue_mask=0", "sun_min=0.0005", "cascades=255"] {
+            assert!(title.has(now), "{now}");
+        }
+        // Frames go by: the sun stays, nothing is waited for.
+        for _ in 0..4 {
+            assert_eq!(title.draw(), (true, false));
+            assert_eq!(frame(&mut h, None), None);
+            assert!(title.has("sun_min=0.0005") && title.has("queue_mask=0"));
+        }
+        // Only bits the title has are left, and only those of them that are asked for.
+        let line = frame(&mut h, Some("queue_mask=0xFFF0")).unwrap();
+        assert_eq!(line, format!("1 held: queue_mask=56896, not 65520 {own}"));
+        assert!(title.has("queue_mask=0xDE40"));
+        assert_eq!(frame(&mut h, Some("queue_mask=0xDE4F")), Some(format!("1 held: queue_mask=56911 {own}")));
+        assert!(title.has("queue_mask=0xDE4F"));
+        frame(&mut h, Some("queue_mask=0"));
+        // Beside a cascade that is left out, in either order: the sun is off until the map is clear for the
+        // cascade, as without the queue's word, and that word stays held meanwhile.
+        let sun = format!("{NO_SUN_NAME}=0.0005");
+        for (both, held) in [
+            ("queue_mask=0 cascades=0xF1", format!("queue_mask=0 {own}, cascades=241 (the title's 255)")),
+            ("cascades=0xF1 queue_mask=0", format!("cascades=241 (the title's 255), queue_mask=0 {own}")),
+        ] {
+            title.draw();
+            assert_eq!(frame(&mut h, Some(both)), None, "{both}");
+            assert!(title.has("sun_min=1e9") && title.has("cascades=255") && title.has("queue_mask=0"), "{both}");
+            assert_eq!(settled(&mut title, &mut h), format!("2 held: {held}; given back: {sun}"), "{both}");
+            assert!(title.has("sun_min=0.0005") && title.has("cascades=0xF1") && title.has("queue_mask=0"), "{both}");
+            // The cascade comes back at once, and no map is cleared for the queue's word that stays.
+            let line = frame(&mut h, Some("queue_mask=0")).unwrap();
+            assert_eq!(line, format!("1 held: queue_mask=0 {own}; given back: cascades=255"), "{both}");
+            assert!(title.has("sun_min=0.0005"), "{both}");
+        }
+        // The title sets bits again (+0x5eb7410 ORs 0x42 into it): cleared at the next frame's end, and what the
+        // title wrote is its own from then on.
+        title.set("queue_mask=0x42");
+        assert_eq!(frame(&mut h, None), None);
+        assert!(title.has("queue_mask=0"));
+        let line = frame(&mut h, Some("")).unwrap();
+        assert_eq!(line, "none held; given back: queue_mask=66");
+        assert!(title.has("queue_mask=0x42") && title.has("sun_min=0.0005") && title.has("cascades=255"));
+    }
+
+    /// A reset makes targets by the queue mask, so it finds the title's own, in the word and in the copy the render
+    /// threads ask; the cascades, which nothing is made by, stay held. The next frame's end takes it away again.
+    #[test]
+    fn a_reset_finds_the_queue_mask_as_the_title_had_it() {
+        const NOW: &str = "@76B8FE4:u32=0xDE4F";
+        let mut title = Title::new();
+        for own in ["sun_min=0.0005", "cascades=255", "queue_mask=0xDE4F", NOW] {
+            title.set(own);
+        }
+        title.world(45, 0);
+        title.draw();
+        let mut h = holder(&mut title);
+        // Nothing of it is held: a reset touches neither word.
+        title.set("@76B8FE4:u32=0");
+        // SAFETY: the mock image.
+        unsafe { h.before_reset() };
+        assert!(title.has("queue_mask=0xDE4F") && title.has("@76B8FE4:u32=0"));
+        frame(&mut h, Some("queue_mask=0 cascades=0xF1"));
+        settled(&mut title, &mut h);
+        for _ in 0..2 {
+            // The title's next frame copies the word.
+            title.set("@76B8FE4:u32=0");
+            assert!(title.has("queue_mask=0") && title.has("cascades=0xF1"));
+            // It asks twice before a reset.
+            for _ in 0..2 {
+                // SAFETY: the mock image.
+                unsafe { h.before_reset() };
+                assert!(title.has("queue_mask=0xDE4F") && title.has(NOW) && title.has("cascades=0xF1"));
+            }
+            frame(&mut h, None);
+            for _ in 0..4 {
+                title.draw();
+                frame(&mut h, None);
+            }
+        }
+        assert!(title.has("queue_mask=0") && title.has("cascades=0xF1"));
     }
 
     /// Measured in the title: after the loading screen, play took its other map, whose far parts still held a

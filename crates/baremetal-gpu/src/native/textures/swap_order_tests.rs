@@ -30,6 +30,8 @@ struct Set {
     /// Textures that wait it had no room for, and those shown already.
     refused: Rc<Cell<u64>>,
     refused_shown: Rc<Cell<u64>>,
+    commits: Rc<Cell<u64>>,
+    looked: Rc<Cell<u64>>,
 }
 
 impl Set {
@@ -41,18 +43,17 @@ impl Set {
             ms: Rc::default(),
             refused: Rc::default(),
             refused_shown: Rc::default(),
+            commits: Rc::default(),
+            looked: Rc::default(),
         };
         let s = set.clone();
         *t.host.backend.set.borrow_mut() = Some(Box::new(move |asked, waits| {
-            s.over();
+            let what = members::For { waits, tight: false };
             let one = |(texture, bytes): &(Rc<usize>, u64)| {
-                let new = s.members.borrow_mut().want(**texture, *bytes, waits, s.now(), || (**texture, Rc::downgrade(texture)));
+                let has = s.members.borrow_mut().want(**texture, *bytes, what, s.now(), gone, || (**texture, Rc::downgrade(texture))).is_some();
                 let refused = if waits { &s.refused } else { &s.refused_shown };
-                match new {
-                    Some(_) => _ = s.inside.borrow_mut().insert(**texture),
-                    None => refused.set(refused.get() + 1),
-                }
-                new.is_some()
+                refused.set(refused.get() + u64::from(!has));
+                has
             };
             asked.iter().map(one).collect()
         }));
@@ -61,15 +62,30 @@ impl Set {
     fn now(&self) -> Instant {
         self.start + Duration::from_millis(self.ms.get())
     }
-    fn over(&self) {
-        // Work committed before keeps what it has.
-        for (texture, _) in self.members.borrow_mut().over(self.now(), |(_, texture)| texture.strong_count() == 0) {
-            self.inside.borrow_mut().remove(&texture);
+    /// Before a submission's command buffer is made (`Metal::ahead_round`). Work committed before keeps
+    /// what it has. No allocation is both removed and added before one commit.
+    fn commit(&self) {
+        if !self.members.borrow().has_new() && self.ms.get() < self.looked.get() + 250 {
+            return;
+        }
+        self.looked.set(self.ms.get());
+        let (mut inside, mut added) = (self.inside.borrow_mut(), HashSet::new());
+        let left = self.members.borrow_mut().settle(self.now(), gone, |&(texture, _)| assert!(added.insert(texture)));
+        for (texture, _) in &left {
+            assert!(inside.remove(texture) && !added.contains(texture), "removed and added before one commit");
+        }
+        self.commits.set(self.commits.get() + u64::from(!left.is_empty() || !added.is_empty()));
+        for texture in added {
+            assert!(inside.insert(texture), "added twice");
         }
     }
     fn has(&self, texture: usize) -> bool {
         self.inside.borrow().contains(&texture)
     }
+}
+
+fn gone((_, texture): &(usize, Weak<usize>)) -> bool {
+    texture.strong_count() == 0
 }
 
 /// `count` textures of `side` texels and `mips` levels one after the other in title memory, each
@@ -332,10 +348,13 @@ fn a_texture_the_set_had_no_room_for_is_not_shown_to_running_work() {
     }
     w.t.sync_dirty();
     // Everything of before has left.
+    set.commit();
     set.ms.set(10_000);
+    set.commit();
     let others: Vec<_> = (0..32).map(|n| Rc::new(1_000_000 + n)).collect();
     w.t.host.backend.sizes.borrow_mut().extend(others.iter().map(|t| (**t, 4 << 20)));
     assert!(w.t.host.backend.reside_ahead(&others, true).iter().all(|&has| has));
+    set.commit();
     w.t.host.backend.work.set(Some((30, 29)));
     for &key in &keys {
         w.t.restore_shrunk(key);
@@ -343,18 +362,125 @@ fn a_texture_the_set_had_no_room_for_is_not_shown_to_running_work() {
     w.t.sync_dirty();
     let had: Vec<_> = (0..4).map(|i| w.shown(0, i)).collect();
     assert_eq!((w.t.incoming.swap.held().0, set.refused.get()), (4, 4));
-    let mut whole_after = 0;
+    let (mut whole_after, mut was) = (0, had.clone());
     for n in 0..100 {
         set.ms.set(set.ms.get() + 60);
         w.t.host.backend.work.set(Some((31 + n, 30 + n)));
         w.t.sync_dirty();
         let shown: Vec<_> = (0..4).map(|i| w.shown(0, i)).collect();
-        let black = shown.iter().zip(&had).filter(|&(t, had)| t != had && !set.has(*t)).count();
+        let black = shown.iter().zip(&was).filter(|&(t, was)| t != was && !set.has(*t)).count();
         let tally = w.t.incoming.swap.tally;
         assert_eq!((black, tally.at_limit), (0, 0), "after {n} submissions, shown under running work without being resident: {tally:?}");
+        set.commit();
         whole_after += usize::from(shown == had);
+        was = shown;
     }
     assert_eq!(whole_after, 34, "one submission after the two seconds of the others");
+}
+
+/// A submission brings a texture that waits, other contents, and a texture made a moment ago. The set is
+/// committed once for all of it: each commit costs the kernel milliseconds under the title's lock.
+#[test]
+fn a_submission_commits_the_set_once() {
+    let (mut w, set) = World::new(6, 512, 10, true, true);
+    let set = set.unwrap();
+    let keys = w.keys.clone();
+    w.t.host.backend.work.set(None);
+    assert!(w.t.shrink(keys[0]) > 0);
+    w.t.sync_dirty();
+    set.ms.set(10_000);
+    set.commit();
+    set.commits.set(0);
+    let mut commits = Vec::new();
+    for n in 0..18u64 {
+        w.t.host.backend.work.set(Some((30 + n, 29 + n)));
+        if n == 4 {
+            w.t.restore_shrunk(keys[0]);
+            w.make_anew(5, &[0, 1]);
+        }
+        w.write(1 + (n as usize) % 4, 0, 0x40 + n as u8);
+        submit(&mut w.t, &keys);
+        set.commit();
+        commits.push(set.commits.replace(0));
+        set.ms.set(set.ms.get() + 16);
+    }
+    // Contents that change go into the copies there are: nothing new for the set.
+    assert_eq!(commits.iter().enumerate().filter(|c| *c.1 > 0).collect::<Vec<_>>(), [(4, &1)], "(submission, commits)");
+}
+
+/// A random life with pauses, as for a pipeline to be made or in the background, after which everything's
+/// time in the set is over ([`Set::commit`] looks at what each commit removes and adds).
+#[test]
+fn no_commit_both_removes_and_adds_a_texture() {
+    let mut commits = 0;
+    for seed in 1..=40u64 {
+        const COUNT: usize = 8;
+        let (mut w, set) = World::new(COUNT, 512, 10, true, true);
+        let set = set.unwrap();
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut mapped = [true; COUNT];
+        for n in 0..200u64 {
+            for _ in 0..dice.roll(3) {
+                let i = dice.roll(COUNT);
+                let from = w.finest();
+                match dice.roll(6) {
+                    0 => w.write(i, if mapped[i] { 0 } else { from }, n as u8 | 1),
+                    1 | 2 => {
+                        // One of the levels in between.
+                        let m = 1 + dice.roll(3);
+                        let level = i * w.size + kept_end(&w.layout, m + 1)..i * w.size + kept_end(&w.layout, m);
+                        w.memory[level.clone()].fill(n as u8 | 1);
+                        marks::note(w.memory.as_ptr() as usize + level.start, level.len());
+                    }
+                    3 => {
+                        if mapped[i] { w.unmap(i, from) } else { w.map(i, from) }
+                        mapped[i] = !mapped[i];
+                    }
+                    4 => _ = w.t.shrink(w.keys[i]),
+                    _ => w.t.restore_shrunk(w.keys[i]),
+                }
+            }
+            let pause = dice.roll(20) == 0;
+            set.ms.set(set.ms.get() + if pause { 2500 } else { 50 });
+            w.t.incoming.swap.limit = if pause { Duration::ZERO } else { Duration::from_secs(3600) };
+            w.t.host.backend.work.set(Some((10 + n, if pause { 10 + n } else { 6 + n })));
+            let named: Vec<usize> = (0..COUNT).filter(|_| dice.roll(3) == 0).map(|i| w.keys[i]).collect();
+            submit(&mut w.t, &named);
+            set.commit();
+        }
+        commits += set.commits.get();
+    }
+    assert!(commits > 1000, "only {commits} commits");
+}
+
+/// The GPU takes longer over the work of before than a member stays in the set: the texture that waits is
+/// asked for again, so that it is there for all work since its mark.
+#[test]
+fn a_texture_that_waits_long_stays_resident() {
+    let (mut w, set) = World::new(1, 512, 10, true, true);
+    let set = set.unwrap();
+    let key = w.keys[0];
+    w.t.host.backend.work.set(None);
+    assert!(w.t.shrink(key) > 0);
+    w.t.sync_dirty();
+    set.ms.set(10_000);
+    set.commit();
+    let had = w.shown(0, 0);
+    w.t.restore_shrunk(key);
+    for n in 0..12 {
+        w.t.host.backend.work.set(Some((30 + n, 29)));
+        w.t.sync_dirty();
+        set.commit();
+        assert_eq!(w.shown(0, 0), had);
+        let x = w.t.incoming.swap.waiting.get_mut(&key).expect("waits");
+        assert!(set.has(*x.tex), "after {} ms", 300 * n);
+        // As long ago as the set's time says.
+        x.turn.asked -= Duration::from_millis(300);
+        set.ms.set(set.ms.get() + 300);
+    }
+    w.t.host.backend.work.set(Some((50, 30)));
+    w.t.sync_dirty();
+    assert_ne!(w.shown(0, 0), had);
 }
 
 /// The limit comes before there is room: the backend is asked once more before the texture is shown.
@@ -835,7 +961,7 @@ fn life(seed: u64, on: bool, side: u32, steps: u32, most: Option<u64>) -> Found 
         // Some of it is committed later than work that began after it.
         while held.len() > 2 || !held.is_empty() && dice.roll(3) != 0 {
             let (serial, names) = held.remove(dice.roll(held.len()));
-            set.over();
+            set.commit();
             for (h, s) in heap_sets.iter_mut().enumerate() {
                 if set.ms.get() >= s.at + 500 {
                     s.inside = before[h].iter().copied().collect();
@@ -947,3 +1073,6 @@ fn a_texture_larger_than_the_room_is_read_while_others_wait() {
     }
     assert!(after[1].is_some(), "{after:?}");
 }
+
+#[path = "swap_walk_tests.rs"]
+mod walk;

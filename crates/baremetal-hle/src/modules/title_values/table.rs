@@ -113,7 +113,9 @@ pub(super) enum Rule {
     /// Only raise it, up to the size of the pool of streamed memory; back down it never goes below what
     /// is handed out of the pool, as a hand-out compares the two for being equal (+0x523851f).
     Budget,
-    /// Only clear bits of it: the sun shadow cascades, some of which the title leaves out itself in cutscenes.
+    /// Only clear bits of it: the sun shadow cascades, some of which the title leaves out itself in cutscenes,
+    /// and the passes that go to its second queue. Two places have this rule: which one an item is for says its
+    /// place ([`CASCADES`]), never the rule.
     Mask,
     /// Only take it from 1 to 0, once the title has made the targets it stands for, and it is 1 again
     /// when the title makes them anew (a reset of its frame resources): it makes none while this is 0.
@@ -157,12 +159,22 @@ const fn phase(name: &'static str, kind: u32, at: usize) -> Named {
     }
 }
 
+/// Where the title has the sun shadow cascades that are drawn (`cascades`): `hold` waits for a cleared shadow map
+/// before one of them is left out, and knows the item by this place.
+pub(super) const CASCADES: usize = 0x84D_E7DA;
+
+/// Where the title has the passes that may go to its second queue (`queue_mask`). A reset makes targets by this
+/// word too (`hold`: before a reset it is the title's own again).
+pub(super) const QUEUE_MASK: usize = 0x76B_8FE0;
+/// The title's copy of [`QUEUE_MASK`] for the frame its render threads work on (+0x2629530).
+pub(super) const QUEUE_MASK_NOW: usize = QUEUE_MASK + 4;
+
 /// The names. A live tool of the PC side (`phone_live.py`) uses the same ones.
 pub(super) static NAMED: &[Named] = &[
     // Under this strength of the sun there is no sun shadow at all (+0x146da97).
     at("sun_min", 0x84D_DBF0, F32, 0.0, 1e9),
     // The sun shadow cascades that are drawn, a bit each, the nearest first (+0x7b5171, +0x111c5b9).
-    ruled(at("cascades", 0x84D_E7DA, U8, 0.0, 255.0), Rule::Mask),
+    ruled(at("cascades", CASCADES, U8, 0.0, 255.0), Rule::Mask),
     // How many cascades take all objects, not only coarse ones (+0x9806c3), and how far they reach
     // (+0x146e029).
     ruled(at("cascade_limit", 0x84D_DBE0, I32, 2.0, 4.0), Rule::Lower),
@@ -214,6 +226,15 @@ pub(super) static NAMED: &[Named] = &[
     phase("sun_maps_off", 0x16, 0x751),
     phase("rain_maps_off", 0x28, 0x751),
     phase("mirror_off", 0x2B, 0x751),
+    // The passes that may go to the title's second queue, a bit each: 0xDE4F at its start (+0x1ca31f0). Once a
+    // frame +0x2629530 latches it into the word behind it (+0x76b8fe4), which its render threads ask through
+    // +0x522dda0; a thread that is none asks this word itself there. 0 is the title's own single-queue mode: the
+    // latch gives 0 by itself while the byte +0xa943959 is 0, and of the fifteen places that ask, four ask for
+    // a bit that 0xDE4F has clear (0x20, 0x80, 0x100, 0x2000), so the path without the queue runs in every
+    // frame. The title ORs 0x42 into it (+0x5eb7410): bits are only cleared here, and one the title sets again
+    // is cleared again at the next frame's end. The bit 0x200 is asked as well when targets are made: at the start
+    // and at every reset (+0x26204b0, +0x1d95620, +0x5793e50): their maker gets another number with the bit.
+    ruled(at("queue_mask", QUEUE_MASK, U32, 0.0, 65535.0), Rule::Mask),
     // Sound: voices mixed at most and what they may cost (+0x4dca10e, +0x4dca142); each sound updated
     // only in its turn (+0x148184d), when its number and the update's agree under a mask (+0x1481867):
     // without the mask that byte does nothing. The title clears the mask in every frame, after the
@@ -646,6 +667,9 @@ mod tests {
             ("tex_budget=2304", "goes from 1879048192 to 4170186752"),
             ("tex_budget=0x100000000", "goes from 1879048192"),
             ("meters=17", "goes from 0 to 16"),
+            ("queue_mask=65536", "goes from 0 to 65535"),
+            ("queue_mask=-1", "is no u32"),
+            ("queue_mask=0.5", "is no u32"),
             // Code, read-only data, just past the data, another section.
             ("@146DA20:u8=0", "outside the title's writable data"),
             ("@61ECC90:u32=0", "outside the title's writable data"),
@@ -659,6 +683,9 @@ mod tests {
             ("@876E10C:u32=0", "that is reflections, a u8"),
             ("@84DDBE0:f32=1", "that is cascade_limit, a i32"),
             ("@84DDBE1:u8=1", "that is cascade_limit, a i32"),
+            ("@76B8FE0:u8=0", "that is queue_mask, a u32"),
+            ("@76B8FE2:u8=0", "that is queue_mask, a u32"),
+            ("@76B8FE0:u64=0", "that is queue_mask, a u32"),
             // The words the feature goes by.
             ("@75DE420:u8=1", "itself goes by"),
             ("@75DE454:u32=0", "itself goes by"),
@@ -865,6 +892,43 @@ mod tests {
         }
     }
 
+    /// `queue_mask` is the word the title's passes ask before they go to its second queue: a u32 of the image's
+    /// data, by its name or by its place, from 0 (everything on one queue) to all sixteen bits, and with the rule
+    /// that only clears bits. That rule is the cascades' too, and names neither: the cascades are their place.
+    #[test]
+    fn the_queue_mask_is_a_word_that_only_loses_bits() {
+        let asked = parse("queue_mask=0 cascades=0xF1");
+        assert_eq!(asked.bad, Vec::<String>::new());
+        let mask = &asked.items[0];
+        assert_eq!(
+            (&*mask.name, mask.place, mask.kind, mask.rule, mask.bits),
+            ("queue_mask", Place::Image(0x76B_8FE0), U32, Rule::Mask, Some(0))
+        );
+        for (text, value) in [
+            ("queue_mask=0xDE4F", 0xDE4F),
+            ("queue_mask=65535", 0xFFFF),
+            ("QUEUE_MASK=1", 1),
+            ("@76B8FE0:u32=0x4000", 0x4000),
+            ("@0x76b8fe0:U32=0", 0),
+        ] {
+            let asked = parse(text);
+            assert_eq!(asked.bad, Vec::<String>::new(), "{text}");
+            assert_eq!(bits(&asked, "queue_mask"), Some(value), "{text}");
+            assert_eq!(asked.items[0].rule, Rule::Mask, "{text}");
+        }
+        let own = parse("queue_mask=title");
+        assert_eq!((own.items.len(), bits(&own, "queue_mask")), (1, None));
+        // The word behind it is the title's latch of it (+0x2629530 writes it in every frame): another place.
+        assert_eq!(&*parse("@76B8FE4:u32=0").items[0].name, "@76B8FE4:u32");
+        let with_rule = |rule| {
+            let named = NAMED.iter().filter(move |n| n.rule == rule);
+            named.map(|n| n.name).collect::<Vec<_>>()
+        };
+        assert_eq!(with_rule(Rule::Mask), ["cascades", "queue_mask"]);
+        let cascades = NAMED.iter().filter(|n| n.place == Place::Image(CASCADES));
+        assert_eq!(cascades.map(|n| n.name).collect::<Vec<_>>(), ["cascades"]);
+    }
+
     /// The sets the values are tried in on the phone.
     #[test]
     fn the_sets_tried_live_are_read_as_they_are_written_there() {
@@ -881,6 +945,7 @@ mod tests {
             "stream_dist_a=4 stream_dist_b=4 hair_step=-8 anim_far=20 vehicle_lod=0.5 people_share=0.5",
             "tex_budget=2415919104",
             "far_faces=0 people=0 traffic=0 lamp_views=3 lamp_distance=0.6 decal_dist=0.35 motion=0",
+            "queue_mask=0",
         ] {
             let asked = parse(set);
             assert_eq!(asked.bad, Vec::<String>::new(), "{set}");

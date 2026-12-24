@@ -45,8 +45,14 @@ super::switches! {
         "The title's job queue gives its core away while it waits for another thread's push; 0 = it spins; needs a new lift";
     SAVES_KEPT: Int = "0", Host, Experimental, Value,
         "Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's";
+    SOUND_REPEATS: Bool = "off", Host, Diagnostic, OnlyOne,
+        "1: logs every 10 s how many decoded sound packets were decoded in the minute before too (what keeping them saves)";
     SOUND_ROUND_MS: Int = "the title's", Host, Experimental, Value,
         "Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15";
+    SOUND_STOPPED_SKIP: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused)";
+    SOUND_TAKE_OVER: Bool = "off", Host, Experimental, OnlyOne,
+        "1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good)";
     SPLIT_STREAM_FILE: Bool = "off", Host, Experimental, OnlyOne,
         "1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use";
     STALL_REPORT: Int = "10 on iOS, else off", Host, Diagnostic, Value,
@@ -79,12 +85,14 @@ super::switches! {
         "Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none";
     TITLE_VALUES_FILE: String = "title-values.txt in Documents on iOS, else unset", Host, Experimental, Value,
         "File with more of them, read again in play when it changes; an item in it wins over the switch's; off = no file";
+    TRACE_PLACE: Bool = "off", Host, Diagnostic, Number,
+        "Logs the camera's place every 5 s and its drops, the title's distance factors, loading waits and the owner's pad mark";
     UI_SIZE: String = "the title's", Host, Experimental, Value,
         "Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160)";
     WORLD_STEP_MS: Int = "the title's", Host, Experimental, Value,
-        "Longest step of the title's world in a frame in ms, 67 to 100 (its own is 66.7: slow motion below 15 fps); 0 = its own";
+        "Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own";
     WORLD_STEP_WAITS: Int = "0", Host, Experimental, Value,
-        "With more reads waiting than this (100) WORLD_STEP_MS is the title's own, until none has waited for 1 s; 0 off";
+        "With more reads waiting than this WORLD_STEP_MS is 100 at most (the title's own if 100) till few wait for 1 s; 0 off";
     XMEM_HEAP_POOL_MIB: Int = "unset", Host, Experimental, Value,
         "XMemAllocDefault blocks of at least this many MiB come from pool-backed memory, not the host heap; unset = none";
 
@@ -623,7 +631,7 @@ super::switches! {
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_GROUPS: List = "unset", Gpu, Experimental, Value,
-        "<name>:[off,][<run>/<of>,]<hash>,...;<name>:...: shader groups left out, or run in <run> of <of> frames; off = later";
+        "<name>:[off,][count,][<n>/<of>,]<hash>,..;..: groups left out, or run <n> of <of> frames; off = later; count = counted";
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,
@@ -691,7 +699,7 @@ super::switches! {
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CLOTH: List = "unset", Gpu, Diagnostic, Value,
-        "Hashes of mesh shaders (no mesh: vertex or pixel): a line when a cloth draw's rows, colour table or mask change";
+        "all, or mesh shader hashes: a line when a cloth draw's rows, table (and its texels) or material textures change";
     TRACE_CONTENT: String = "unset", Gpu, Diagnostic, Value,
         "<dir>[,<seconds>[,<format>]]: dumps content draws' tables and textures, from that second, one format only";
     TRACE_CREATE: Int = "off", Gpu, Diagnostic, Value,

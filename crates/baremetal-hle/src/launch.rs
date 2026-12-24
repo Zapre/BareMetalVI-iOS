@@ -816,6 +816,8 @@ fn prepare(start: Start) -> Result<Running> {
     crate::modules::stream_budget::start_relief();
     // Numbers held in the title's own data (`BAREMETAL_TITLE_VALUES`), and the file they are tuned with.
     crate::modules::title_values::start(&data_root);
+    // Where the camera is, its drops, the distance factors and the loading, in the log (`BAREMETAL_TRACE_PLACE`).
+    crate::place::start();
     // The sun's shadow maps are drawn in one of every few frames (`BAREMETAL_SUN_HOLD`).
     #[cfg(target_arch = "aarch64")]
     crate::modules::sun_hold::start();

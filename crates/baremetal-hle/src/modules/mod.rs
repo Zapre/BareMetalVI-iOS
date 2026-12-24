@@ -9,7 +9,8 @@
 //! `xaudio2`, `xstore` stubs.
 
 pub mod app_state;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(test, target_vendor = "apple"))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub mod apu;
 pub mod audio;
 #[cfg(any(all(target_vendor = "apple", target_arch = "aarch64"), test))]
@@ -29,6 +30,9 @@ pub mod kernel;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod movie_reads;
 pub(crate) mod load_steps;
+/// Where the time of the title's reads goes, for DirectStorage's line (`BAREMETAL_TRACE_PLACE`).
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod load_waits;
 #[cfg(any(test, target_vendor = "apple"))]
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) mod sound_watch;

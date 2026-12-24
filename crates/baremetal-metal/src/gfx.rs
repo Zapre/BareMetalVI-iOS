@@ -1154,24 +1154,6 @@ fn views_in(tex: &ProtocolObject<dyn MTLTexture>, from: Format, to: Format) -> b
     false
 }
 
-/// Whether a texture of `from` may be viewed as `to`: uncompressed formats of one texel size, or
-/// a block format and its sRGB or signed twin. Never wider than what Metal casts (it asserts on
-/// the rest); a depth view of a colour texture is not one of them.
-fn castable(from: Format, to: Format) -> bool {
-    use Format::*;
-    let twin = |f| match f {
-        Bc1Srgb => Bc1,
-        Bc3Srgb => Bc3,
-        Bc7Srgb => Bc7,
-        Bc6hSigned => Bc6h,
-        f => f,
-    };
-    if matches!(to, D32Float | D32FloatS8 | D16Unorm) {
-        return false;
-    }
-    if from.block().0 == 1 { from.block() == to.block() } else { twin(from) == twin(to) }
-}
-
 fn tex_type(d: TexDim) -> MTLTextureType {
     match d {
         TexDim::D2 => MTLTextureType::Type2D,
@@ -2724,7 +2706,7 @@ impl ResourceBackend for Metal {
         let title_format = if is_depth(source) && !stencil { t.format } else { v.format };
         // Metal asserts on a format it cannot cast the texture to, too: a title view left in a
         // heap over a resource object the title has since made anew, with another format.
-        if format != source && !stencil && !castable(t.format, v.format) {
+        if format != source && !stencil && !crate::texture_usage::castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         // `BAREMETAL_TEXTURE_COMPRESS=2` or `3`: a target declared without format views.
@@ -5228,7 +5210,7 @@ impl Metal {
                         None
                     } else if !is_depth(src.tex.pixelFormat())
                         && !is_depth(dst.tex.pixelFormat())
-                        && castable(src.format, dst.format)
+                        && crate::texture_usage::castable(src.format, dst.format)
                         && views_in(&src.tex, src.format, dst.format)
                         && src.tex.textureType() == dst.tex.textureType()
                     {
