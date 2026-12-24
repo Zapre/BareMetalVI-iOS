@@ -95,8 +95,9 @@ class Awc:
         p = self.payload(t)
         samples, again = struct.unpack_from('<Ii', p, 0)
         ch = p[0x1d]
-        # (`again`: the sample a looping sound goes back to, -1: none; the loop's end is its last sample)
-        loop = (again // ch, samples // ch) if ch in (1, 2) and 0 <= again // ch < samples // ch - 2 * 960 else None
+        # (`again`: the sample a looping sound goes back to, -1: none; the loop's end is its last sample. Unlike `samples` it
+        # counts one channel: it is never above samples / channels, and there the sound before the end comes a second time)
+        loop = (again, samples // ch) if ch in (1, 2) and 0 <= again < samples // ch - 2 * 960 else None
         return dict(samples=samples, rate=struct.unpack_from('<H', p, 8)[0], codec=p[0x1c], channels=ch, loop=loop)
 
     def rebuild(self, new_payloads):
