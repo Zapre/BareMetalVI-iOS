@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Puts our change for long steps of the title's world (step_patch.h) into the lifted unit that holds it.
+"""Puts our changes for long steps of the title's world (step_patch.h) into the lifted units that hold them.
 
     python tools/lift-win/step_patch.py --units <folder> [--units <folder> ...] <image.exe> <out folder>
 
 --units   folders with the lift's tu_*.c. A file in a later folder stands in for the one of the same name in an earlier
           one, as in rebuild.py: give the folders of the other patches after the lift's own.
 
-Writes the changed unit into the out folder and nothing else; rebuild.py takes it with a last --units <out folder>. The
-unit may be the lifter's, tighten.py's or hot_patch.py's. What changes is in step_patch.h, how it was checked in
-check/step_check.py. A library built with it exports rt_step_most_ms; the host asks only such a library for a step of
-the world over 100 ms (BAREMETAL_WORLD_STEP_MS).
+Writes the two changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out
+folder>. A unit may be the lifter's, tighten.py's or hot_patch.py's. What changes is in step_patch.h, how it was checked
+in check/step_check.py. A library built with them exports rt_step_most_ms; the host asks only such a library for a step
+of the world over 100 ms (BAREMETAL_WORLD_STEP_MS).
 
-The change rests on what the title's function does and on three of its constants, so the tool compares them with a
-digest and stops when the image is another version. The anchor must be there exactly once, followed by the two lines
-that use its value, and with the added lines taken out the unit must be its source again. check/step_patch_test.py tests
-those refusals.
+The changes rest on what the title's functions do and on their constants, so the tool compares them with a digest and
+stops when the image is another version. Each anchor must be there exactly once, followed by the lines that use its
+value, and with the added lines taken out a unit must be its source again. check/step_patch_test.py tests those
+refusals.
 
 Input and output hold code made from the game: outside the repository.
 """
@@ -28,16 +28,23 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 # unit: (the part of step_patch.h it needs, {function: [(anchor, the lines that must follow it, the line to add)]}).
-# The anchor is the whole line that works out 18 * step; the access helper's name differs between the forms of a unit.
+# The anchor is the whole line that works out the rate times the step; the access helper's name differs between the
+# forms of a unit. What follows it: the lines that use its value, in their order, with no other value put into x1
+# before the last of them.
 UNITS = {
     'tu_00037.c': ('SP_SMOOTH_UNIT', {
         'f_102ffa0': [(r'x1 = h_vmulss\(x0, \w+\(H\(0x14615d84cull\)\)\); xh1 = xz\(\);',
                        [r'\{ X128 t = h_bcd\(x1\); x1 = t; xh1 = xz\(\); \}', r'x3 = h_fma_ps\(x1, x3, x2, 0, 0\); xh3 = xz\(\);'],
                        'SP_WHOLE_WAY();')]}),
+    'tu_00205.c': ('SP_TURN_UNIT', {
+        'f_4b4fc60': [(r'x1 = h_vmulss\(x1, \w+\(H\(0x146159bd0ull\)\)\); xh1 = xz\(\);',
+                       [r'\{ r4 -= 8; .*\bc->x\[1\]=x1; .*\bf_43bebf0\(c\); .*'],
+                       'SP_WHOLE_TURN();')]}),
 }
-# What the change was derived from: the function, the 18, the 0.75 and its square. (rva, bytes).
-READ = [(0x102ffa0, 0x327), (0x615d84c, 4), (0x6159cc4, 4), (0x615d380, 4)]
-DIGEST = '8cbdaede9c7bf356f57b48858a373d647650c1e006fb47cb26e805ef463cde5f'
+# What the changes were derived from: the smoothing, its 18, the 0.75 and its square; the turn towards a line of
+# points, the turn by a share below it, and the 10. (rva, bytes).
+READ = [(0x102ffa0, 0x327), (0x615d84c, 4), (0x6159cc4, 4), (0x615d380, 4), (0x4b4fc60, 0x13c), (0x43bebf0, 0x5e0), (0x6159bd0, 4)]
+DIGEST = 'd11c374eb6430ddea104261cb748723043c478b3a88d6329535a37e2266560c1'
 START = re.compile(r'^__attribute__\(\(noinline\)\) void (f_[0-9a-f]+)\(Cpu \*c\) \{ FUNC_PROLOGUE(?:_Y)?\(\);$')
 # How far behind the anchor its two uses may be.
 NEAR = 6
@@ -79,6 +86,8 @@ def patch(unit: str, text: str, part: str, functions: dict, header: str):
                 i = next((j for j in range(i + 1, min(found[0] + NEAR + 1, hi)) if re.fullmatch(use, lines[j])), None)
                 if i is None:
                     sys.exit(f'{unit}: {name}: the anchor\'s value is not used as the change expects')
+            if any(lines[j].startswith('x1 = ') for j in range(found[0] + 1, i)):
+                sys.exit(f'{unit}: {name}: another value comes between the anchor and its use')
             add[found[0]] = line
     inc = [i for i, l in enumerate(lines[:20]) if l == '#include "rt.h"']
     if len(inc) != 1:
@@ -112,7 +121,7 @@ def main():
         sys.exit(f'{a.out} must be outside the repository and not an input folder.')
     got = digest(a.exe)
     if got != DIGEST:
-        sys.exit(f'{a.exe}: the smoothing is not the one this change was made for (digest {got})')
+        sys.exit(f'{a.exe}: the functions are not the ones these changes were made for (digest {got})')
     header = (HERE / 'step_patch.h').read_text(encoding='utf-8')
     a.out.mkdir(parents=True, exist_ok=True)
     for unit, (part, functions) in UNITS.items():

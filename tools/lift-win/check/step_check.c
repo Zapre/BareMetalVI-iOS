@@ -1,12 +1,14 @@
-/* step_check.c: the title's smoothing of a person's point, f_102ffa0, three ways on this PC: the title's own x86-64
- * code, its lifted C (b_*), and the lifted C after step_patch.py (a_*). step_check.py takes the lifted C from the unit
- * folders, builds this file around it and runs it.
+/* step_check.c: the two functions step_patch.py changes, three ways on this PC: the title's own x86-64 code, its
+ * lifted C (b_*), and the lifted C after step_patch.py (a_*). step_check.py takes the lifted C from the unit folders,
+ * builds this file around it and runs it.
  *
  *   step_check <image.exe> <cases> <seed>
  *
- * The image is laid out as the loader maps it, wherever there is room. The functions f_102ffa0 calls are models here,
- * the same for all three sides (in the title's code their first bytes become a jump to the model), except f_5305350,
- * which calls nothing and runs as itself. A case sets up a person, the step of the main clock and what the models
+ * The image is laid out as the loader maps it, wherever there is room. The functions the two call are models here, the
+ * same for all three sides (in the title's code their first bytes become a jump to the model), except f_5305350 and
+ * f_43bebf0, which call nothing and run as themselves.
+ *
+ * THE SMOOTHING OF A PERSON'S POINT, f_102ffa0. A case sets up a person, the step of the main clock and what the models
  * answer, runs each side from the same bytes, and compares the person's memory and the calls that were made.
  *
  * own    the lifted C before the change against the title's code. Bit for bit, except where a reciprocal square root
@@ -17,7 +19,15 @@
  *        exactly 1, and what the title's own code gives there.
  * rest   frames in a row with one goal, at steps from 16 to 250 ms: before and the title's code swing at 0.75 from the
  *        goal for ever from 112 ms on; after is at the goal with the first frame from 56 ms on, and the same as before
- *        up to 55 ms. */
+ *        up to 55 ms.
+ *
+ * THE TURN TOWARDS A LINE OF POINTS, f_4b4fc60. A case sets up the heading of whoever follows the line, the line's
+ * direction and the step; what is compared is the direction the function hands on (to f_2e5b80), and the calls.
+ *
+ * turn own, same, whole  as above; the share of the way is 10 * step here, so "same" is every step up to 100 ms.
+ * turn rest              frames in a row, each heading being what the last frame handed on: how far the heading is
+ *                        from the line. Before and in the title's code it passes the line from 101 ms on and never
+ *                        settles from 200 ms on; after, it is on the line with the first frame from 100 ms on. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
@@ -115,12 +125,51 @@ void f_501bf10(Cpu *c) { leave(c, m_501bf10(c->r[1])); }
 void f_4eaa5a0(Cpu *c) { leave(c, m_4eaa5a0((u32)c->r[1])); }
 void f_103ba50(Cpu *c) { m_103ba50(c->r[1], c->r[2], c->r[8], c->r[9]); leave(c, c->r[0]); }
 
+/* ---- the turn towards a line of points: its models ---- */
+#define F_TURN 0x144b4fc60ull
+static _Alignas(64) u8 follower[0x200], route[0x600], seat[0x40], frame_of[0x40];
+static struct { u8 busy; float line[4], heading, pose[4], pose_w; } U;
+static float handed[4][4];
+static u32 handed_n[4];
+static u64 n_4dd11b0(u32 id) { note(21, id, 0); return U.busy; }
+static void n_4b4fda0(u64 self, u64 out, u32 at) { note(22, self - (u64)route, at); memcpy((void *)out, U.line, 16); }
+static u64 n_4d9f7c0(u32 id) { note(23, id, 0); return (u64)seat; }
+static u64 n_4ecfea0(u64 at) { note(24, at - (u64)seat, 0); return (u64)frame_of; }
+static float n_4edcc50(u64 pose, float w, u8 how) { note(25, M64(pose) ^ M64(pose + 8), (u64)M32(&w) << 8 | how); return U.heading; }
+static void n_2e5b80(u32 n, u64 job) {
+  u64 kept_by = M64(job);
+  note(26, n, M64(kept_by) - (u64)follower);
+  note(27, M64(job + 8) - (u64)IMG, M64(job + 16) - (u64)IMG);
+  note(28, M64(job + 24) - (u64)IMG, 0);
+  memcpy(handed[side], (void *)(kept_by + 0x10), 16);
+  handed_n[side]++;
+}
+static u64 y_4dd11b0(u32 id) { return n_4dd11b0(id); }
+static void y_4b4fda0(u64 a, u64 b, u32 d) { n_4b4fda0(a, b, d); }
+static u64 y_4d9f7c0(u32 id) { return n_4d9f7c0(id); }
+static u64 y_4ecfea0(u64 a) { return n_4ecfea0(a); }
+static float y_4edcc50(u64 a, float w, u8 how) { return n_4edcc50(a, w, how); }
+static float y_cosf(float a) { return cosf(a); }
+static float y_sinf(float a) { return sinf(a); }
+static void y_2e5b80(u32 n, u64 job) { n_2e5b80(n, job); }
+static void answer(Cpu *c, float v) { X128 x; memset(&x, 0, 16); x.f[0] = v; c->x[0] = x; c->r[4] += 8; }
+void f_4dd11b0(Cpu *c) { leave(c, n_4dd11b0((u32)c->r[1])); }
+void f_4b4fda0(Cpu *c) { n_4b4fda0(c->r[1], c->r[2], (u32)c->r[8]); leave(c, c->r[0]); }
+void f_4d9f7c0(Cpu *c) { leave(c, n_4d9f7c0((u32)c->r[1])); }
+void f_4ecfea0(Cpu *c) { leave(c, n_4ecfea0(c->r[1])); }
+void f_4edcc50(Cpu *c) { answer(c, n_4edcc50(c->r[1], c->x[1].f[0], (u8)c->r[8])); }
+void f_5f40770(Cpu *c) { answer(c, cosf(c->x[0].f[0])); }   /* the executable's imports of cosf and sinf */
+void f_5f407b0(Cpu *c) { answer(c, sinf(c->x[0].f[0])); }
+void f_2e5b80(Cpu *c) { n_2e5b80((u32)c->r[1], c->r[2]); leave(c, c->r[0]); }
+
 #include "functions.h"
 
 /* ---- the image ---- */
 static const struct { u32 rva; void *to; } MODELS[] = {
   {0x4da6540, x_4da6540}, {0x50e1520, x_50e1520}, {0x501bbd0, x_501bbd0}, {0x351aad0, x_351aad0}, {0x3515630, x_3515630}, {0x4de7c70, x_4de7c70},
-  {0x1913f0, x_1913f0}, {0x4dc3790, x_4dc3790}, {0x4dd7540, x_4dd7540}, {0x501bf10, x_501bf10}, {0x4eaa5a0, x_4eaa5a0}, {0x103ba50, x_103ba50}};
+  {0x1913f0, x_1913f0}, {0x4dc3790, x_4dc3790}, {0x4dd7540, x_4dd7540}, {0x501bf10, x_501bf10}, {0x4eaa5a0, x_4eaa5a0}, {0x103ba50, x_103ba50},
+  {0x4dd11b0, y_4dd11b0}, {0x4b4fda0, y_4b4fda0}, {0x4d9f7c0, y_4d9f7c0}, {0x4ecfea0, y_4ecfea0}, {0x4edcc50, y_4edcc50}, {0x5f40770, y_cosf},
+  {0x5f407b0, y_sinf}, {0x2e5b80, y_2e5b80}};
 
 static int map(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -142,7 +191,9 @@ static int map(const char *path) {
   free(file);
   /* The code these checks are for: the smoothing's first bytes, and its 18. */
   static const u8 head[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00};
-  if (memcmp(G(F_SMOOTH), head, sizeof head) || *(float *)G(0x14615d84cull) != 18.0f) { printf("the image is another version\n"); return 0; }
+  static const u8 turn[] = {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xc0, 0x00, 0x00, 0x00};
+  if (memcmp(G(F_SMOOTH), head, sizeof head) || *(float *)G(0x14615d84cull) != 18.0f || memcmp(G(F_TURN), turn, sizeof turn) ||
+      *(float *)G(0x146159bd0ull) != 10.0f) { printf("the image is another version\n"); return 0; }
   for (u32 i = 0; i < sizeof MODELS / sizeof *MODELS; i++) {
     u8 *p = IMG + MODELS[i].rva;                       /* mov rax, model; jmp rax */
     p[0] = 0x48; p[1] = 0xb8; memcpy(p + 2, &MODELS[i].to, 8); p[10] = 0xff; p[11] = 0xe0;
@@ -357,6 +408,110 @@ static void rest(void) {
   }
 }
 
+/* ---- the turn towards a line of points ---- */
+static void turn_start(int s) { side = s; ncalls[s] = 0; handed_n[s] = 0; memset(handed[s], 0, 16); }
+static void turn_own(int s) {
+  turn_start(s);
+  ((void (*)(void *, void *))G(F_TURN))(route, follower);
+}
+static void turn_lifted(int s, void (*f)(Cpu *)) {
+  static Cpu c;
+  turn_start(s);
+  for (int i = 0; i < 16; i++) { c.r[i] = 0x0101010101010101ull * (u64)(i + 3); memset(&c.x[i], 0x60 + i, 16); memset(&c.xh[i], 0, 16); }
+  u64 top = (u64)(stack + STACK_SZ - 0x400);
+  c.r[4] = top - 8; M64(c.r[4]) = 0x140001000ull;
+  c.r[1] = (u64)route; c.r[2] = (u64)follower;
+  Cpu was = c;
+  f(&c);
+  CHECK(c.r[4] == top && c.r[3] == was.r[3] && c.r[6] == was.r[6] && c.r[7] == was.r[7] && !memcmp(&c.x[6], &was.x[6], 32),
+        "turn, side %d: the registers a call keeps are not kept", s);
+}
+static int turn_same(int a, int b) { return same_calls(a, b) && handed_n[a] == handed_n[b] && !memcmp(handed[a], handed[b], 16); }
+static float tenth_step(void) {
+  float c = 0.1f;
+  u32 bits = M32(&c);
+  for (int d = -8; d <= 8; d++) {
+    u32 b = bits + (u32)d;
+    volatile float s = *(float *)&b, k = s * 10.0f;
+    if (k == 1.0f) return s;
+  }
+  return 0;
+}
+static void heading_dir(float h, float *v) { v[0] = -sinf(h); v[1] = cosf(h); v[2] = 0; v[3] = 0; }
+static float turned(float a) { while (a > 3.14159265f) a -= 6.28318531f; while (a < -3.14159265f) a += 6.28318531f; return a; }
+
+static void turn_cases(u64 n, float tenth) {
+  u64 over = 0, changed = 0, skipped = 0;
+  M32(follower + 0x9c) = 0x4242; M32(route + 0x178) = 3;
+  for (u64 i = 0; i < n; i++) {
+    static const float often[] = {0.0f, 1.0f / 60, 1.0f / 30, 1.0f / 15, 0.0999f, 0.1f, 0.1001f, 0.101f, 0.112f, 0.15f, 0.2f, 0.25f, 0.45f};
+    float step = below(3) ? often[below(sizeof often / sizeof *often)] : within(0.0f, 0.3f);
+    if (below(12) == 0) { u32 b = M32(&tenth) + below(5) - 2; step = *(float *)&b; }
+    volatile float share = step * 10.0f;
+    U.busy = below(16) == 0;
+    U.heading = within(-3.2f, 3.2f);
+    float to = below(8) ? U.heading + within(-3.1f, 3.1f) : below(2) ? U.heading : U.heading + 3.14159265f;
+    heading_dir(to, U.line);
+    if (below(6) == 0) { U.line[2] = within(-0.5f, 0.5f); }           /* a line that climbs */
+    for (int k = 0; k < 4; k++) U.pose[k] = within(-1, 1);
+    memcpy(frame_of, U.pose, 16); *(float *)(frame_of + 0x10) = U.pose_w = within(-1, 1);
+    *(float *)STEP = step;
+    turn_own(0);
+    turn_lifted(1, b_f_4b4fc60);
+    turn_lifted(2, a_f_4b4fc60);
+    skipped += U.busy;
+    CHECK(handed_n[0] == (U.busy ? 0u : 1u), "turn case %llu: the title's code handed on %u directions", i, handed_n[0]);
+    CHECK(turn_same(0, 1), "turn case %llu: the lifted code differs from the title's (step %g)", i, step);
+    if (!(share > 1.0f) || U.busy) {
+      CHECK(turn_same(1, 2), "turn case %llu: the change differs where it must not (step %g)", i, step);
+    } else {
+      over++;
+      changed += memcmp(handed[1], handed[2], 16) != 0;
+      CHECK(same_calls(1, 2), "turn case %llu: the change makes other calls", i);
+      *(float *)STEP = tenth;
+      turn_lifted(3, b_f_4b4fc60);
+      CHECK(turn_same(2, 3), "turn case %llu: at step %g the change is not what the code gives at the whole way", i, step);
+      turn_own(3);
+      CHECK(turn_same(2, 3), "turn case %llu: at step %g the change is not what the title's code gives at the whole way", i, step);
+    }
+  }
+  printf("turn: %llu cases (%llu with nothing to turn); own: lifted as the title's code, bit for bit, in all\n", n, skipped);
+  printf("turn whole: %llu cases with 10 * step over 1; the change gives another direction than before in %llu of them\n", over, changed);
+  CHECK(over > n / 6 && changed > over / 2, "too few cases reach the turn (%llu, %llu)", over, changed);
+}
+
+static void turn_rest(void) {
+  static const int ms[] = {16, 33, 67, 100, 101, 112, 150, 199, 200, 250};
+  enum { FRAMES = 40 };
+  printf("turn rest: how far the heading is from the line, in degrees (it starts 40 away), after frames 1, 2, 3 and %d\n", FRAMES);
+  printf("  step ms   the title's code                    before the change                   after the change\n");
+  for (u32 m = 0; m < sizeof ms / sizeof *ms; m++) {
+    float step = (float)ms[m] / 1000.0f, line = 0.6f, away[3][4];
+    volatile float share = step * 10.0f;
+    int alike_own = 1, alike_before = 1;
+    float h[3] = {line + 0.6981317f, line + 0.6981317f, line + 0.6981317f};
+    for (int f = 0; f < FRAMES; f++) {
+      for (int s = 0; s < 3; s++) {
+        U.busy = 0; U.heading = h[s]; heading_dir(line, U.line);
+        *(float *)STEP = step;
+        if (s == 0) turn_own(0); else turn_lifted(s, s == 1 ? b_f_4b4fc60 : a_f_4b4fc60);
+        h[s] = atan2f(-handed[s][0], handed[s][1]);
+        if (f < 3 || f == FRAMES - 1) away[s][f < 3 ? f : 3] = fabsf(turned(h[s] - line)) * 57.29578f;
+      }
+      alike_own &= M32(&h[0]) == M32(&h[1]);
+      alike_before &= M32(&h[1]) == M32(&h[2]);
+    }
+    printf("  %7d ", ms[m]);
+    for (int s = 0; s < 3; s++) printf("  %8.3f %8.3f %8.3f %8.3f", away[s][0], away[s][1], away[s][2], away[s][3]);
+    printf("\n");
+    CHECK(alike_own, "turn, %d ms: the lifted code does not follow the title's", ms[m]);
+    if (share <= 1.0f) CHECK(alike_before, "turn, %d ms: the change differs below the whole way", ms[m]);
+    else CHECK(away[2][0] < 0.1f && away[2][3] < 0.1f, "turn, %d ms: after the change the heading is not on the line", ms[m]);
+    if (ms[m] >= 200) CHECK(away[0][3] > 20.0f && away[1][3] > 20.0f, "turn, %d ms: the title's code settled", ms[m]);
+    if (ms[m] >= 67 && ms[m] <= 150) CHECK(away[0][3] < 0.1f, "turn, %d ms: the title's code did not settle", ms[m]);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) { printf("step_check <image.exe> <cases> <seed>\n"); return 2; }
   u64 n = strtoull(argv[2], 0, 10);
@@ -372,6 +527,11 @@ int main(int argc, char **argv) {
   CHECK(whole > 0.0555f && whole < 0.0556f && below_it <= 1.0f, "no step is the whole way");
   cases(n, whole);
   rest();
+  float tenth = tenth_step();
+  printf("the step that is the whole turn: %.9g s (10 times it is 1)\n", tenth);
+  CHECK(tenth > 0.0999f && tenth < 0.1001f, "no step is the whole turn");
+  turn_cases(n / 4 + 1, tenth);
+  turn_rest();
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;
 }

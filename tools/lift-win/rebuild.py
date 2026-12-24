@@ -3,7 +3,7 @@
 
     python tools/lift-win/rebuild.py <work folder> <base dist folder> <out dist folder>
         --units <folder> [--units <folder> ...] [--flag=-DX ...] [--drop=-DX ...] [--librt <dylib>]
-        [--order <file>] [--reuse <work folder> ...] [--jobs 8] [--compile-only]
+        [--order <file>] [--reuse <work folder> ...] [--as-reused] [--jobs 8] [--compile-only]
 
 --units   folders that hold tu_*.c, table.c and rt_unit.c of one image (tighten.py writes the tu_*.c). A file in a later
           folder stands in for the one of the same name in an earlier folder.
@@ -13,6 +13,11 @@
           an object there was made from is not compiled, the object is linked. For a change of a few units (and of helpers
           that give the same results): the other units keep the older header's code. Several times for a build that
           itself reused another's objects: the first folder that has a unit's object gives it.
+--as-reused  a unit that no --reuse folder has as it is, but that one has an object of, made from another text, is
+          compiled as that build compiled it: with its header and its flags (the last such folder's: the newest build
+          of the unit). Its object then differs from that build's only where its text does (a change to a few
+          functions of a unit: check/step_objects.py). Without it such a unit gets this checkout's header, which
+          changes every function that uses a helper the header has since changed.
 --librt   the runtime to link against and to pack, instead of the base dist's.
 
 The header is crates/baremetal-recomp/src/rt.h and rt_vec.h of this checkout, joined as the lifter joins them. A unit is
@@ -59,6 +64,7 @@ def main():
     ap.add_argument('--librt', type=lambda p: Path(p).resolve())
     ap.add_argument('--order', type=lambda p: Path(p).resolve())
     ap.add_argument('--reuse', action='append', default=[], type=lambda p: Path(p).resolve())
+    ap.add_argument('--as-reused', action='store_true')
     ap.add_argument('--stem', default='game_scarlett_master', help='the library to build, lib<stem>.dylib')
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--compile-only', action='store_true')
@@ -97,33 +103,43 @@ def main():
     stamps_at = a.work / 'stamps.json'
     stamps = json.loads(stamps_at.read_text()) if stamps_at.exists() else {}
 
+    as_built = {}                                   # unit: (header folder, header text, flags) of the build it is compiled as
+
     def compile_one(n):
         body = src[n].read_bytes()
-        own = flags + ([] if n == 'rt_unit.c' else ['-DRT_IMG_CONST'])              # rt_unit.c defines IMG
+        include, head, base = as_built.get(n, (hdr, text, flags))
+        own = base + ([] if n == 'rt_unit.c' else ['-DRT_IMG_CONST'])               # rt_unit.c defines IMG
         o = obj / n.replace('.c', '.o')
-        stamp = hashlib.sha256(b'\0'.join([body, text, ' '.join(own).encode()])).hexdigest()
+        stamp = hashlib.sha256(b'\0'.join([body, head, ' '.join(own).encode()])).hexdigest()
         if stamps.get(n) == stamp and o.exists():
             return n, stamp, 0.0, 0.0, None
         c = cut / n
         c.write_bytes(body)
-        rc, wall, cpu, out = R.run([R.CLANG] + own + ['-I', hdr, '-c', c, '-o', o])
+        rc, wall, cpu, out = R.run([R.CLANG] + own + ['-I', include, '-c', c, '-o', o])
         c.unlink()
         return n, stamp, wall, cpu, out if rc else None
-    reused = {}
+    reused, older = {}, {}
     for reuse in a.reuse:
         old_text = (reuse / 'hdr' / 'rt.h').read_bytes()
         old_flags = re.search(r'flags: (.*)', (reuse / 'report.txt').read_text())[1].strip()
         old = json.loads((reuse / 'stamps.json').read_text())
         found = 0
         for n in names:
-            if n in reused:
-                continue
             own = old_flags + ('' if n == 'rt_unit.c' else ' -DRT_IMG_CONST')
             o = reuse / 'obj' / n.replace('.c', '.o')
-            if old.get(n) == hashlib.sha256(b'\0'.join([src[n].read_bytes(), old_text, own.encode()])).hexdigest() and o.exists():
+            if n in reused or n not in old or not o.exists():
+                continue
+            if old[n] == hashlib.sha256(b'\0'.join([src[n].read_bytes(), old_text, own.encode()])).hexdigest():
                 reused[n] = o
                 found += 1
+            else:
+                older[n] = (reuse, old_text, old_flags.split(' '))                  # a later folder's build of it is newer
         R.note(f'{found} objects from {reuse} (header {hashlib.sha256(old_text).hexdigest()[:16]})')
+    if a.as_reused:
+        for n in sorted(set(older) - set(reused)):
+            reuse, old_text, old_flags = older[n]
+            as_built[n] = (reuse / 'hdr', old_text, old_flags)
+            R.note(f'{n} is compiled as {reuse} compiled it (header {hashlib.sha256(old_text).hexdigest()[:16]})')
     todo = [n for n in names if n not in reused]
     start, cpu_total, slowest, made = time.monotonic(), 0.0, (0.0, ''), 0
     with cf.ThreadPoolExecutor(a.jobs) as pool:
