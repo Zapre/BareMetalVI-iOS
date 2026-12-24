@@ -22,6 +22,8 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
+        // One thread may run many tests.
+        pixels(|p| *p = Pixels::default());
         // A test's processor may stand still for a while: no budget to speak of.
         Self { trace: Trace::default(), start: Instant::now(), picture: 0, spec: spec_for(10_000_000) }
     }
@@ -150,7 +152,7 @@ fn a_mark_tells_what_was_before_and_what_is_drawn() {
     run.trace.numbers.clear();
     run.trace.names = Some(read_names("aa PS_PedSkin"));
     let Cmd::Draw { binding: Some(b), .. } = &list[0][0].cmds[0] else { panic!("a draw") };
-    PIXELS.lock().unwrap().get_or_insert_default().insert(Rc::as_ptr(b) as usize, "aa".into());
+    pixels(|p| p.made(Rc::as_ptr(b) as usize, Some("aa")));
     run.trace.marks = run.trace.marks.wrapping_sub(1);
     let lines: Vec<String> = (0..40).flat_map(|_| run.look(&d, &list)).collect();
     assert!(lines[0].starts_with("black: the owner's mark in picture 12: 0 textures wrong now, 1 events of the last 15 s"), "{}", lines[0]);
@@ -192,7 +194,7 @@ fn of_people(run: &mut Run, lists: &[Vec<Rc<NativeList<Recording>>>]) {
     run.trace.names = Some(read_names("aa PS_PedSkin"));
     for l in lists.iter().flatten() {
         let Cmd::Draw { binding: Some(b), .. } = &l.cmds[0] else { panic!("a draw") };
-        PIXELS.lock().unwrap().get_or_insert_default().insert(Rc::as_ptr(b) as usize, "aa".into());
+        pixels(|p| p.made(Rc::as_ptr(b) as usize, Some("aa")));
     }
 }
 
@@ -374,4 +376,22 @@ fn many_draws_leave_the_time_for_looking() {
     let before = run.trace.counts.textures;
     run.look(&d, &std::iter::repeat_n(one[0].clone(), 50).collect::<Vec<_>>());
     assert_eq!(run.trace.counts.textures - before, 1, "its texture once, not fifty times");
+}
+
+/// Another pipeline at the address of one that is gone, with the same mesh shader, is called by its own pixel
+/// shader: skin is not taken for what lay there before.
+#[test]
+fn an_address_used_again_has_the_new_program() {
+    let ((d, _), mut run) = (person(), Run::new());
+    let lists = material(&d);
+    let Cmd::Draw { binding: Some(b), .. } = &lists[0][0].cmds[0] else { panic!("a draw") };
+    run.trace.names = Some(read_names("aa PS_Wall\nbb PS_PedSkin"));
+    for (pixel, surface, name) in [(Some("aa"), Surface::Unknown, Some("PS_Wall")), (Some("bb"), Surface::Person, Some("PS_PedSkin")), (None, Surface::Unknown, None)] {
+        pixels(|p| p.made(Rc::as_ptr(b) as usize, pixel));
+        run.look(&d, &lists);
+        let n = run.trace.program(b);
+        let program = &run.trace.programs[n as usize];
+        assert_eq!((program.pixel.as_deref(), program.called.as_deref()), (pixel, name));
+        assert_eq!(program.surface == Surface::Person, surface == Surface::Person, "{pixel:?}");
+    }
 }
