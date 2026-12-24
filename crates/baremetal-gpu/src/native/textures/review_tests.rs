@@ -2,6 +2,7 @@
 //! tests did not ask for.
 
 use super::super::incoming::tests::{KEY, Scene};
+use crate::native::host::mirror_tests::Step;
 use super::tests::*;
 use super::*;
 
@@ -354,10 +355,12 @@ fn a_heard_write_does_not_bring_levels_that_wait_to_be_named() {
 
 /// A texture with levels is shrunk, restored, written, mapped, unmapped, placed and named in any
 /// order, with things happening while its levels are read. No entry ever shows a texture nothing was
-/// uploaded into, a level is never black, and in the end all of it is there.
+/// uploaded into, a level is never black, and in the end all of it is there. The second half has work
+/// in flight all the time and entries that wait for it (`swap.rs`): what they show is resident first.
 #[test]
 fn whatever_happens_to_a_texture_with_levels_it_ends_up_whole() {
-    for seed in 1..120u64 {
+    for seed in 1..240u64 {
+        let (waits, ahead) = (seed >= 120, seed % 3 != 0);
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut random = move |n: usize| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
@@ -367,6 +370,8 @@ fn whatever_happens_to_a_texture_with_levels_it_ends_up_whole() {
         let mut s = Scene::with(None, |t| {
             t.marks = Marks::new(true);
             t.incoming.fill_first = true;
+            t.incoming.swap.on = waits;
+            t.host.backend.ahead.set(ahead);
         });
         let _kept = retained::force(seed % 2 == 0);
         let since = s.step();
@@ -403,6 +408,10 @@ fn whatever_happens_to_a_texture_with_levels_it_ends_up_whole() {
             _ => {}
         };
         for step in 0..200 {
+            if waits {
+                let done = s.t.host.backend.work.get().map_or(0, |w| w.1);
+                s.t.host.backend.work.set(Some((step + 10, done.max(step + 9 - random(6) as u64))));
+            }
             let (r, which) = (random(14), random(4));
             event(&mut s, &mut value, &mut from, r, which);
             if random(4) == 0 {
@@ -422,11 +431,24 @@ fn whatever_happens_to_a_texture_with_levels_it_ends_up_whole() {
         }
         s.memory.fill(0x77);
         note(at, size);
-        for _ in 0..700 {
+        for mark in 0..700 {
+            if waits {
+                // The GPU never rests, unless that is what the entries wait for.
+                s.t.host.backend.work.set(ahead.then_some((mark + 300, mark + 297)));
+            }
             s.t.restore_shrunk(KEY);
             submit(&mut s.t, &[KEY]);
         }
         assert_eq!(s.seen_empty(since).0, [], "seed {seed}: shown before it was filled");
+        if waits && ahead {
+            let steps = s.t.host.backend.steps.borrow();
+            for (i, step) in steps.iter().enumerate().skip(since) {
+                if let Step::Entry(t) = step {
+                    assert!(steps[..i].contains(&Step::Resident(*t)), "seed {seed}: shown before it was resident");
+                }
+            }
+            assert_eq!(s.t.incoming.swap.held(), (0, 0), "seed {seed}");
+        }
         let m = &s.t.marks;
         let state = (s.t.shrunk.contains(&KEY), s.t.trimmed.contains(&KEY), s.t.incoming.why(KEY), m.suspects.get(&KEY), m.plain.len());
         assert_eq!(s.dropped(), s.floor(), "seed {seed}: shrunk, trimmed, wish, suspect, plain {state:?}");

@@ -18,6 +18,10 @@ use super::*;
 use crate::native::content_hash::{self, Hash};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// When heap entries may take another host texture (`BAREMETAL_TEXTURE_SWAP_WAIT`).
+#[path = "swap.rs"]
+pub(super) mod swap;
+
 /// Syncs until a key whose title memory did not hold what a wish asked for may be asked again,
 /// doubled each time up to the longest wait.
 const FIRST_WAIT: u64 = 16;
@@ -47,6 +51,18 @@ pub(in crate::native) struct Wish<T> {
     serial: u64,
     /// Made, and being filled.
     made: Option<(Rc<T>, TextureDesc)>,
+    /// The sync that asked for it.
+    asked: u64,
+    /// `swap.rs`: one that waited already was filled again, and it goes on with its mark; and since
+    /// when it, or one it takes the place of, has waited.
+    named: Option<u64>,
+    since: Option<std::time::Instant>,
+}
+
+impl<T> Wish<T> {
+    fn new(why: Why, dropped: usize, serial: u64, asked: u64) -> Self {
+        Self { why, dropped, serial, made: None, asked, named: None, since: None }
+    }
 }
 
 /// A key a wish was refused for.
@@ -65,6 +81,8 @@ pub(in crate::native) struct Incoming<T> {
     /// ([`Title::full_levels`]).
     pub(super) fill_copied: bool,
     wishes: FastMap<usize, Wish<T>>,
+    /// Filled textures whose turn to be shown has not come (`swap.rs`).
+    pub(super) swap: swap::Swap<T>,
     later: FastMap<usize, Later>,
     /// The first sync at which a wait of `later` not listed yet ends.
     next: u64,
@@ -76,6 +94,7 @@ impl<T> Incoming<T> {
             fill_first: baremetal_core::switches::TEXTURE_FILL_FIRST.on(),
             fill_copied: baremetal_core::switches::TEXTURE_FILL_COPIED.on(),
             wishes: FastMap::default(),
+            swap: swap::Swap::new(baremetal_core::switches::TEXTURE_SWAP_WAIT.on()),
             later: FastMap::default(),
             next: u64::MAX,
         }
@@ -104,6 +123,7 @@ impl<T> Incoming<T> {
 
     /// Texture `key` is gone, or has another copy now.
     pub(super) fn forget(&mut self, key: usize) {
+        self.swap.forget(key);
         if !self.wishes.is_empty() {
             self.wishes.remove(&key);
         }
@@ -115,6 +135,15 @@ impl<T> Incoming<T> {
     /// Whether a new copy of texture `key` is on its way: its memory is read for that.
     pub(super) fn is_wished(&self, key: usize) -> bool {
         self.wishes.contains_key(&key)
+    }
+
+    fn is_wished_small(&self, key: usize) -> bool {
+        self.wishes.get(&key).is_some_and(|w| w.why == Why::Shrunk)
+    }
+
+    /// Whether texture `key` gets another copy: one is wished for, or filled and waiting (`swap.rs`).
+    pub(super) fn is_coming(&self, key: usize) -> bool {
+        self.wishes.contains_key(&key) || self.swap.contains(key)
     }
 
     /// What texture `key` was refused for may be there now.
@@ -136,6 +165,8 @@ pub(super) struct Own {
     exact: bool,
     /// What the copy was read from, when the read is of the levels it has.
     last: Option<Hash>,
+    /// The bytes the copy was read from, and their hash.
+    copy: Option<(usize, Hash)>,
     /// The bytes a copy without its top `skip + i` levels is read from ([`Tracked::sync_size_at`]).
     sizes: Vec<usize>,
 }
@@ -290,6 +321,7 @@ impl Job {
             #[cfg(target_vendor = "apple")]
             row_base: None,
             own: Some(Found::Missing),
+            same_levels: false,
             key: self.key,
             serial: self.serial,
             bytes: self.read_size,
@@ -343,6 +375,9 @@ impl Job {
             ready.hash = content_hash::hash(kept);
             ready.probe = probe_hash(None, kept.as_ptr() as usize, size, Some(&self.layout), false, false, &mut Vec::new());
         }
+        ready.same_levels = own.copy.is_some_and(|(size, last)| {
+            hash == last || size < self.read_size && content_hash::hash(&tiled[..size]) == last
+        });
         ready.unreadable = unreadable && self.pools.mapped_len(self.memory, size) < size;
         ready.filled = self.filled(unreadable, self.skip + off);
         ready.own = Some(Found::New(self.skip + off));
@@ -364,12 +399,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// contents are the GPU's.
     fn wish(&mut self, key: usize, why: Why, dropped: usize) -> bool {
         let Some(t) = self.textures.get(&key).filter(|t| !t.kept_from_memory()) else { return false };
-        self.incoming.wishes.insert(key, Wish { why, dropped, serial: t.serial, made: None });
+        self.incoming.wishes.insert(key, Wish::new(why, dropped, t.serial, self.sync_serial));
         true
     }
 
     /// The keys a sync reads besides those found changed: never filled, and those with a wish.
     pub(super) fn take_unloaded(&mut self) -> FastSet<usize> {
+        self.show_turns();
         let mut keys = std::mem::take(&mut self.unloaded);
         if self.incoming.wishes.is_empty() {
             return keys;
@@ -381,7 +417,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for key in over {
             self.drop_wish(key);
         }
-        keys.extend(self.incoming.wishes.iter().filter(|(_, w)| w.made.is_none()).map(|(&k, _)| k));
+        keys.extend(self.wishes_to_read());
         keys
     }
 
@@ -396,12 +432,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let last = if whole { w.dropped } else { last_top(&t.info).max(w.dropped) };
         let sizes = (w.dropped..=last).map(|d| t.sync_size_at(d)).collect();
         let last = t.last.filter(|_| w.why == Why::Changed && w.dropped == t.dropped);
-        Some((w.dropped, Own { picture: !t.blank, exact: w.why == Why::Shrunk, last, sizes }))
+        let copy = t.last.filter(|_| self.incoming.swap.on).map(|last| (t.sync_size(), last));
+        Some((w.dropped, Own { picture: !t.blank, exact: w.why == Why::Shrunk, last, copy, sizes }))
     }
 
     /// Whether texture `key` may be wished for: none is waiting, and none was refused just now.
     pub(super) fn may_wish(&self, key: usize) -> bool {
         !self.incoming.wishes.contains_key(&key)
+            && !self.incoming.swap.is_current(key)
             && self.incoming.later.get(&key).is_none_or(|l| self.sync_serial >= l.at)
     }
 
@@ -417,6 +455,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// The wish for texture `key` comes to nothing: it keeps the copy it has.
     fn drop_wish(&mut self, key: usize) {
         match self.incoming.wishes.remove(&key).map(|w| w.why) {
+            // An earlier one that is small waits for its turn.
+            Some(Why::Shrunk) if self.waits_small(key) => {}
             Some(Why::Shrunk) => {
                 self.shrunk.remove(&key);
                 self.trim_if_coarser(key);
@@ -429,7 +469,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Texture `key` gets its missing levels when their pages are mapped, and at the next sync those
     /// mapped since its copy was asked for: the round over the trimmed textures that this mapping
     /// brought went by without it.
-    fn trim_if_coarser(&mut self, key: usize) {
+    pub(super) fn trim_if_coarser(&mut self, key: usize) {
         if self.textures.get(&key).is_some_and(|t| t.dropped > t.info.dropped_levels()) && self.trimmed.insert(key) {
             self.marks.finer.push(key);
         }
@@ -453,9 +493,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// [`Title::restore_shrunk`] for a filled copy: whole again once the whole one is filled. One
     /// whose pages are gone stays as it is.
     pub(super) fn wish_whole(&mut self, key: usize) {
-        if self.incoming.wishes.get(&key).is_some_and(|w| w.why == Why::Shrunk) {
+        let (wished, waits) = (self.incoming.is_wished_small(key), self.waits_small(key));
+        if wished {
             self.drop_wish(key);
+        }
+        if waits {
+            self.drop_waiting(key);
+        }
+        if wished || waits {
             return;
+        }
+        if self.waits_uncut(key) {
+            self.drop_waiting(key);
         }
         // Whole instead of the size it had. It stays listed as cut until it is: its memory may be gone.
         if self.incoming.wishes.get(&key).is_some_and(|w| w.why == Why::Uncut && w.made.is_none()) {
@@ -580,10 +629,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 return None;
             }
         };
+        if why == Why::Changed && dropped == t.dropped && self.goes_in_place(r, dropped) {
+            self.drop_wish(r.key);
+            self.written_in_place(r.key);
+            r.own = None;
+            return None;
+        }
         let Some(desc) = t.info.host_desc_without(dropped) else {
             self.drop_wish(r.key);
             return None;
         };
+        r.same_levels = r.same_levels || self.is_same_texture(r, dropped);
         if r.levels.is_none() {
             // Smaller, from the copy itself: its memory holds something else, or nothing.
             let Some((levels, mips)) = levels_of_copy(&self.host.backend, &t.texture, t.dropped, dropped, &desc) else {
@@ -595,7 +651,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             r.filled.held = usize::MAX;
             DONE[3].fetch_add(1, Relaxed);
         }
-        let Ok(tex) = self.host.texture(&desc) else {
+        let (waited, named, since) = self.waited_for(r.key, dropped, r);
+        let Some(tex) = waited.or_else(|| self.host.texture(&desc).ok()) else {
             self.drop_wish(r.key);
             if why == Why::Changed {
                 self.no_room(r.key);
@@ -605,7 +662,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return None;
         };
         let w = self.incoming.wishes.get_mut(&r.key).expect("looked up above");
-        w.dropped = dropped;
+        (w.dropped, w.named, w.since) = (dropped, named, since);
         w.made = Some((tex.clone(), desc));
         Some(tex)
     }
@@ -676,17 +733,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let (floor, last) = (t.info.dropped_levels(), t.last);
         let Ok(tex) = self.host.texture(&desc) else { return false };
         upload_levels(&self.host.backend, &tex, &levels);
-        if self.put_in_place(key, tex, dropped, &desc, floor).is_none() {
-            return false;
+        if !self.cut_waits(key, &tex, dropped, &desc, mips) {
+            self.incoming.swap.shown_now(&tex);
+            if self.put_in_place(key, tex, dropped, &desc, floor).is_none() {
+                return false;
+            }
+            self.note_cut(key, mips, last);
         }
-        let t = self.textures.get_mut(&key).expect("put in place");
-        // Its picture is whole. The hash is of what the large one was read from, more bytes than this
-        // one would be: no look at its memory finds it unchanged.
-        (t.uploads, t.uploaded_mips, t.last, t.filled.held) = (1, mips, last, usize::MAX);
         self.trimmed.remove(&key);
         self.trimmed_queue.retain(|&k| k != key);
         self.shrunk.insert(key);
         true
+    }
+
+    /// Texture `key` shows a copy that was filled out of its last one, which was read from bytes
+    /// hashed `last`.
+    pub(super) fn note_cut(&mut self, key: usize, mips: u32, last: Option<Hash>) {
+        let Some(t) = self.textures.get_mut(&key) else { return };
+        // Its picture is whole. The hash is of what the large one was read from, more bytes than this
+        // one would be: no look at its memory finds it unchanged.
+        (t.uploads, t.uploaded_mips, t.last, t.filled.held) = (1, mips, last, usize::MAX);
     }
 
     /// The picture of texture `key` in its host texture `from`, which has none of the top `had`, as every level of one of `desc`: the levels it lacks are the
@@ -745,21 +811,29 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if ready.iter().all(|r| r.own.is_none()) {
             return;
         }
+        // With `swap.rs`, shown once all of them are filled and resident.
+        let mut filled = Vec::new();
         for mut r in std::mem::take(ready) {
             if r.own.is_some()
                 && let Some(tex) = self.make_wished(&mut r)
             {
                 let Some((levels, mips, detiled)) = r.levels.take() else { continue };
                 upload_levels(&self.host.backend, &tex, &levels);
-                let Some(serial) = self.show_wished(r.key) else { continue };
-                r.serial = serial;
                 r.levels = Some((Vec::new(), mips, detiled));
                 r.own = None;
+                if self.incoming.swap.on {
+                    filled.push(r);
+                    continue;
+                }
+                let Some(serial) = self.show_wished(r.key) else { continue };
+                r.serial = serial;
             }
             if r.own.is_none() {
                 ready.push(r);
             }
         }
+        let turn = self.turn_of(filled.iter().map(|r| r.key));
+        ready.extend(filled.into_iter().filter_map(|r| self.show_or_wait(r, turn)));
     }
 }
 
@@ -785,6 +859,7 @@ impl Title<baremetal_metal::metal::Metal> {
             let Some((levels, detiled_mips, detiled)) = r.levels.take() else { continue };
             uploads.push(PendingUpload {
                 own: true,
+                same_levels: r.same_levels,
                 target: baremetal_metal::gfx::upload_target(&tex),
                 read_size: r.bytes,
                 levels,
@@ -806,14 +881,42 @@ impl Title<baremetal_metal::metal::Metal> {
     /// The uploads [`Self::start_wishes`] listed are made: their textures are shown, and those
     /// whose title texture went meanwhile are dropped from the list.
     pub(super) fn show_wishes(&mut self, uploads: &mut Vec<PendingUpload>) {
+        let turn = self.turn_of(uploads.iter().filter(|u| u.own).map(|u| u.key));
         uploads.retain_mut(|u| {
             if !u.own {
                 return true;
             }
-            let shown = self.show_wished(u.key);
+            let shown = match turn {
+                Some(_) => self.show_or_wait(u.read(), turn).map(|r| r.serial),
+                None => self.show_wished(u.key),
+            };
             u.serial = shown.unwrap_or(u.serial);
             shown.is_some()
         });
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl PendingUpload {
+    /// The read it was made from, its levels being uploaded.
+    fn read(&self) -> Ready {
+        Ready {
+            comparison: None,
+            row_base: None,
+            own: None,
+            same_levels: self.same_levels,
+            key: self.key,
+            serial: self.serial,
+            bytes: self.read_size,
+            hash: self.hash,
+            probe: self.r_probe,
+            unreadable: self.unreadable,
+            filled: self.filled,
+            blank: self.blank,
+            levels: Some((Vec::new(), self.detiled_mips, self.detiled.clone())),
+            parts: None,
+            cost: Default::default(),
+        }
     }
 }
 

@@ -789,6 +789,13 @@ impl Drop for Heap {
     }
 }
 
+impl Texture {
+    /// Its allocation, for a residency set.
+    pub(crate) fn resource(&self) -> Res {
+        ProtocolObject::from_ref(&*self.tex).retain()
+    }
+}
+
 pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.

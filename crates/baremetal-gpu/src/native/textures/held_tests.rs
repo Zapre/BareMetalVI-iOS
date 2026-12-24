@@ -464,6 +464,7 @@ fn a_walk_never_shows_an_empty_entry() {
                 match *step {
                     Step::Filled(t) => _ = filled.insert(t),
                     Step::Entry(t) => early += usize::from(!filled.contains(&t)),
+                    _ => {}
                 }
             }
             assert_eq!(early, 2 * BLOCKS, "only as the title first makes each view, before the work that reads it");

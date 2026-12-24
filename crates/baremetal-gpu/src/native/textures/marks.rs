@@ -696,6 +696,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for (key, lo, hi) in over {
             let Some(t) = self.textures.get(&key).filter(|t| follows(t)) else { continue };
             let (at, kept, floor) = (t.info.memory as usize, t.sync_size(), t.info.dropped_levels());
+            if hi > at + kept {
+                self.incoming.swap.heard(key);
+            }
             // The finer levels a copy lacks lie past those it keeps: they may be there now.
             if t.dropped > floor && hi > at + kept && self.trimmed.contains(&key) {
                 self.incoming.ask_now(key);

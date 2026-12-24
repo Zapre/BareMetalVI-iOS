@@ -28,6 +28,8 @@ pub struct Metal {
     pub(crate) set_limit: crate::dense::SetLimit,
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Textures resident before the heap entries that show them.
+    pub(crate) ahead: crate::ahead::Ahead,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -735,6 +737,7 @@ impl Metal {
             pool_relief,
             set_limit,
             pool_set: Default::default(),
+            ahead: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
@@ -1833,8 +1836,13 @@ impl ComputeBackend for Metal {
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
+            if let Some(ahead) = self.ahead_set() {
+                queue.0.addResidencySet(ahead);
+            }
             self.count(|c| c.queues += 1);
         }
+        drop(_changes);
+        self.ahead_round();
         Ok(())
     }
 

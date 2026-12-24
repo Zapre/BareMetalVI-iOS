@@ -2326,6 +2326,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.trimmed.insert(key);
         }
         self.host.register_texture(key, &tex);
+        self.incoming.swap.shown_now(&tex);
         if desc.format.is_depth() {
             self.host.register_depth(key, &tex, &desc);
         } else if desc.render_target {
@@ -2844,6 +2845,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             self.unloaded.insert(owner);
         }
+        self.incoming.swap.shown_now(&tex);
+        self.reside_fresh();
         let mut keys = vec![owner];
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == owner).map(|(&k, _)| k));
         keys.extend(self.shared.get(&owner).into_iter().flatten().map(|&(_, k, _)| k));
@@ -3291,6 +3294,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 continue;
             }
             let info = t.info.clone();
+            if clear && !self.may_clear(k) {
+                continue;
+            }
             if clear {
                 OVERLAP_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 OVERLAP_TRACE[3].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4311,6 +4317,7 @@ struct AppliedMetaArgs {
 struct PendingUpload {
     /// Fills a texture nothing shows yet (`incoming.rs`).
     own: bool,
+    same_levels: bool,
     target: baremetal_metal::gfx::UploadTarget,
     read_size: usize,
     levels: Vec<Level>,
@@ -4534,6 +4541,7 @@ impl Title<baremetal_metal::metal::Metal> {
             if seen_targets.insert(target.ptr_id()) {
                 uploads.push(PendingUpload {
                     own: false,
+                    same_levels: false,
                     target,
                     read_size: r.bytes,
                     levels,
@@ -4860,6 +4868,8 @@ struct Ready {
     row_base: Option<crate::native::content_hash::Hash>,
     /// What there was for a texture of its own ([`Job::own`]).
     own: Option<incoming::Found>,
+    /// The levels its copy shows are still in memory as they were (`swap.rs`).
+    same_levels: bool,
     key: usize,
     serial: u64,
     bytes: usize,

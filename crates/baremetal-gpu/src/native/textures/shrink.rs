@@ -187,9 +187,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         effective_limit(self.budget.limit, self.budget_counted(), self.wired().excess())
     }
 
-    /// Bytes of the copies the budget is for: those it can give up or shrink.
+    /// Bytes of the copies the budget is for: those it can give up or shrink. Not what the smaller ones
+    /// that wait for their turn are about to free (`swap.rs`), or more would be shrunk for it.
     pub(super) fn budget_counted(&self) -> u64 {
-        self.budget.live.saturating_sub(self.budget.fixed)
+        self.budget.live.saturating_sub(self.budget.fixed).saturating_sub(self.incoming.swap.frees())
     }
 
     /// Counts again, every `RECHECK` submissions while copies come and go and every
