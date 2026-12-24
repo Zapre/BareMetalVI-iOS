@@ -14,7 +14,8 @@
  * fit       f_3e44840 with the title's own functions below it and a model of its table of sizes: inside the margin's band
  *           every level stays; outside it, and whenever something asks for a fit, the result is the title's own with a
  *           limit smaller by the margin and larger by what waiting jobs give back; without the setting it is the title's.
- * pool      the same function in a loop with a model of the pool, the jobs and the small requests: how many are refused. */
+ * pool      the same function in a loop with a model of the pool, the jobs and the small requests: how many are refused.
+ * large     one large request in a full pool: with the margin it fits whenever it does with the title's own, and as soon. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "rt.h"
@@ -480,10 +481,12 @@ static void loops(u64 cases) {
 /* ---- the fit of the levels ---- */
 static u8 *fit_base; static u32 fit_n; static u64 fit_size[FITS][8]; static u32 fit_zones[16];
 static u32 level_of(u8 *g) { u32 want = g[0xd] >> 1 & 7, limit = g[0xe] >> 1 & 7; return want < limit ? want : limit; }
-/* The title's table of sizes: what a group takes more at a level than at the one it has. */
+static const u8 *fit_has;            /* pool, large: the levels that are really there; else those the groups were given */
+/* The title's table of sizes: what a group takes more at a level than at the one it has. A change that was decided and
+ * not carried out yet counts as still to come (READ in f_3e42ff0: it goes by each texture's own level). */
 void f_3e42ff0(Cpu *c) {
   u8 *g = (u8 *)arg1(c); u32 i = (u32)(g - fit_base) / 16, to = c->r[2] & 7, want = g[0xd] >> 1 & 7;
-  leave(c, fit_size[i][to < want ? to : want] - fit_size[i][level_of(g)]);
+  leave(c, fit_size[i][to < want ? to : want] - fit_size[i][fit_has ? fit_has[i] : level_of(g)]);
 }
 typedef struct { u8 groups[16 * FITS]; u32 cuts[3]; u8 state; } Levels;
 static Levels levels_now(void) { Levels l; memset(&l, 0, sizeof l); memcpy(l.groups, fit_base, 16 * fit_n); memcpy(l.cuts, (void *)FIT_CUTS, 12); l.state = M8(FIT_STATE); return l; }
@@ -572,7 +575,7 @@ typedef struct { u64 refused, asked, changes, let_go; } Pool;
 static Pool pool_run(int s, u64 seed, u32 passes, u32 warm) {
   static struct { u64 pages, due; } back[4096];
   Pool out = {0}; u32 nback = 0; u64 other[24] = {0}, keep = rng; u8 now[FITS]; u8 *job = arena + 0x30000;
-  rng = seed; fit_table();
+  rng = seed; fit_table(); fit_has = now;
   u64 use = 300 * MIB, least = use, most = use; /* the rest of the pool: models, map */
   for (u32 i = 0; i < fit_n; i++) { now[i] = 0; use += fit_size[i][0]; least += fit_size[i][0]; most += fit_size[i][fit_base[16 * i + 0xd] >> 1 & 7]; }
   u64 budget = (least + (most - least) * 3 / 4 + 40 * MIB) & ~0xffffull;
@@ -597,7 +600,7 @@ static Pool pool_run(int s, u64 seed, u32 passes, u32 warm) {
     }
     if (less) { back[nback].pages = less >> 16; back[nback++].due = p + 2; if (count) out.let_go += less; }
   }
-  rng = keep;
+  rng = keep; fit_has = 0;
   return out;
 }
 static void pools(u64 runs) {
@@ -614,6 +617,60 @@ static void pools(u64 runs) {
                                      100. * sum[s].refused / sum[s].asked, sum[s].asked, (double)sum[s].changes / sum[s].asked, (double)sum[s].let_go / MIB / sum[s].asked);
   CHECK(sum[0].refused * 5 > sum[0].asked, "pool: the title's own fit hardly refuses: the model is not the place it is meant for");
   CHECK(sum[1].refused * 50 < sum[1].asked, "pool: requests are still refused with the margin");
+}
+
+/* One large thing (a model, a piece of the map) is wanted in a pool that is full of textures, and asked for again in every
+ * pass until it fits. The frame thread's rule: the first refusal after a picture without one sets the pressure byte, a
+ * picture without a refusal clears it; under it the reserve grows to the whole limit within a second (f_3e446e0), here
+ * 4 pictures. Returns the passes until it fits, or limit. */
+static u32 large_run(int s, u64 seed, u32 mib, int pressure, u32 limit) {
+  static struct { u64 pages, due; } back[4096];
+  u32 nback = 0, waited = 0, since = 0; u64 keep = rng; u8 now[FITS], before = 0; u8 *job = arena + 0x30000;
+  rng = seed; fit_table(); fit_has = now;
+  u64 use = 300 * MIB, least, most, want = (u64)mib * MIB;
+  for (u32 i = 0; i < fit_n; i++) { now[i] = 0; use += fit_size[i][0]; }
+  least = most = use;
+  for (u32 i = 0; i < fit_n; i++) most += fit_size[i][fit_base[16 * i + 0xd] >> 1 & 7] - fit_size[i][0];
+  u64 budget = (least + want + 32 * MIB + (most > least + want ? (most - least - want) / 2 : 0)) & ~0xffffull; /* it fits beside the lowest levels */
+  M64(BUDGET) = budget; M8(PRESSURE) = 0; M64(RESERVE) = 0; M8(STARVED) = 0; rt_stream_fit.picture = 0;
+  for (u32 p = 1; p <= 60 + limit; p++) {
+    u8 starved = M8(STARVED);
+    if (starved && !before && pressure) { M8(PRESSURE) = 1; since = p; } else if (!starved && before) M8(PRESSURE) = 0;
+    before = starved; M8(STARVED) = 0; M32(PICTURE) = p;
+    M64(RESERVE) = M8(PRESSURE) == 1 ? budget / 4 * (p - since < 4 ? p - since : 4) : 0;
+    for (u32 i = 0; i < nback;) if (back[i].due <= p) { use -= back[i].pages << 16; back[i] = back[--nback]; } else i++;
+    if (p > 60) { if (use + want <= budget) break; M8(STARVED) = 1; waited++; }
+    M64(JOBS) = nback ? (u64)job : 0;
+    for (u32 i = 0; i < nback; i++) { M64(job + 0x80 * i) = i + 1 < nback ? (u64)(job + 0x80 * (i + 1)) : 0; M32(job + 0x80 * i + 0x7c) = (u32)-(s32)back[i].pages; }
+    M64(USE) = use;
+    fit(s, p);
+    u64 less = 0;
+    for (u32 i = 0; i < fit_n; i++) {
+      u32 to = level_of(fit_base + 16 * i);
+      if (to < now[i]) { less += fit_size[i][now[i]] - fit_size[i][to]; now[i] = (u8)to; }
+      else if (to > now[i] && use + fit_size[i][to] - fit_size[i][now[i]] <= budget) { use += fit_size[i][to] - fit_size[i][now[i]]; now[i] = (u8)to; }
+    }
+    if (less) { back[nback].pages = less >> 16; back[nback++].due = p + 2; }
+  }
+  M8(PRESSURE) = 0; M64(RESERVE) = 0; M8(STARVED) = 0; M64(JOBS) = 0; rng = keep; fit_has = 0;
+  return waited;
+}
+static void larges(u64 runs) {
+  static const u32 sizes[] = {8, 24, 40, 96, 160};
+  rt_stream_fit.margin_mib = 32;
+  for (int pressure = 1; pressure >= 0; pressure--) for (int k = 0; k < 5; k++) {
+    u64 sum[2] = {0}, never[2] = {0}; u32 worst[2] = {0};
+    for (u64 n = 0; n < runs; n++) {
+      u64 seed = rnd() | 1; u32 w[2];
+      for (int s = 0; s < 2; s++) { w[s] = large_run(s, seed, sizes[k], pressure, 200); never[s] += w[s] == 200; sum[s] += w[s]; if (w[s] > worst[s]) worst[s] = w[s]; }
+      CHECK(w[1] < 200 || w[0] == 200, "large: %u MiB fit with the title's own after %u pictures and never with the margin", sizes[k], w[0]);
+      CHECK(sizes[k] >= 32 || w[1] <= 4, "large: %u MiB is less than the margin and waited %u pictures", sizes[k], w[1]);
+      CHECK(w[1] <= w[0] + 4, "large: %u MiB waited %u pictures, with the title's own %u", sizes[k], w[1], w[0]);
+    }
+    printf("large, %3u MiB, %s: pictures until it fits: title's own %.1f (most %u, never in %llu of %llu), margin 32 %.1f (most %u, never in %llu)\n", sizes[k], pressure ? "with the pressure byte" : "without it         ",
+           (double)sum[0] / runs, worst[0], never[0], runs, (double)sum[1] / runs, worst[1], never[1]);
+  }
+  rt_stream_fit.margin_mib = 0;
 }
 
 static void idle_keeps_cpu(u64 cases) {
@@ -651,6 +708,7 @@ int main(int argc, char **argv) {
   idle_keeps_cpu(cases / 100 + 1);
   fits(cases / 5 + 1);
   pools(cases / 10000 + 1);
+  larges(cases / 5000 + 1);
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;
 }

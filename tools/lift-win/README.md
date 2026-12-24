@@ -282,7 +282,9 @@ next request of any kind is refused, a level is lowered for it, given back two p
 first room there is. With `BAREMETAL_STREAM_MARGIN_MIB=32` the fit leaves 32 MiB free, counts what waiting jobs will give
 back as free, and leaves the levels alone while the room is within 16 MiB of that. It still fits at once when a request
 was refused, under the title's pressure state, and otherwise at least every 8 pictures, so that levels follow the view.
-Unset or 0 gives the title's own fit. The price is texture detail worth 32 to 48 MiB of the budget.
+Unset or 0 gives the title's own fit. The price is texture detail worth 32 to 48 MiB of the budget, and what else the
+title then finds room for. One thing larger than the margin still needs the title's pressure state, as without it: the
+check's `large` cases show both.
 
 The title makes no fit at all while no level is lowered, unless its pressure byte is set, and that byte can stay clear
 while a full pool refuses for minutes. With the margin the first fit comes as soon as less than half of it is free.
