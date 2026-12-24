@@ -292,7 +292,7 @@ only right for short steps: they go a rate times the step of the way to a goal, 
 ```
 python tools\lift-win\step_patch.py --units <units> [--units <other patched units>] <lift input>\<stem>.exe <patched>
 python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched> --reuse <work of the base's build> --as-reused
-python tools\lift-win\check\step_check.py --units <the same folders> <patched> <lift input>\<stem>.exe <check folder>
+python tools\lift-win\check\step_check.py --units <the same folders> <patched> <lift input>\<stem>.exe <check folder> --dylib <new dist>\lib<stem>.dylib
 python tools\lift-win\check\step_objects.py <a unit's object in the base's build> <work>\obj\<the unit>.o   (a pair a unit)
 ```
 
@@ -309,8 +309,13 @@ used as the share of the way (`check/step_patch_test.py` tests the refusals on t
 `check/step_check.py` runs the title's own x86-64 code, its lifted C and the changed lifted C on this PC, with models in
 place of the functions they call: the lifted C is the title's code bit for bit, the change is the unchanged code
 wherever rate * step is 1 or less, and beyond it the title's code at the step that is the whole way; frames in a row
-show the swing before and the rest after. Given the unchanged units for both sides it fails.
+show the swing before and the rest after. Given the unchanged units for both sides it fails. With `--dylib <the finished
+library>` the arm64 code of the two functions and of the two below them is taken out of the library, written as C
+instruction by instruction (`check/a64run.py`'s reading) and run as one more side of every case, which must give the
+changed lifted C's bytes: what is compared is what ships. Given the library without the changes it fails.
 `check/step_objects.py` says what the changes did to the two objects: one function each, a compare and a select.
+`check/a64run.py` now follows every island the linker puts in front of a far function (it read only the first one behind
+a name, and stopped a case at a call through a later one).
 
 `rebuild.py --reuse` may be given several times, for a base that itself reused another build's objects: the first folder
 that has a unit's object gives it. `--as-reused` compiles a changed unit with the header and flags of the build that

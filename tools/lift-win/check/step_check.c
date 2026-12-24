@@ -2,7 +2,7 @@
  * lifted C (b_*), and the lifted C after step_patch.py (a_*). step_check.py takes the lifted C from the unit folders,
  * builds this file around it and runs it.
  *
- *   step_check <image.exe> <cases> <seed>
+ *   step_check <image.exe> <cases> <seed> [<library>]
  *
  * The image is laid out as the loader maps it, wherever there is room. The functions the two call are models here, the
  * same for all three sides (in the title's code their first bytes become a jump to the model), except f_5305350 and
@@ -27,7 +27,11 @@
  * turn own, same, whole  as above; the share of the way is 10 * step here, so "same" is every step up to 100 ms.
  * turn rest              frames in a row, each heading being what the last frame handed on: how far the heading is
  *                        from the line. Before and in the title's code it passes the line from 101 ms on and never
- *                        settles from 200 ms on; after, it is on the line with the first frame from 100 ms on. */
+ *                        settles from 200 ms on; after, it is on the line with the first frame from 100 ms on.
+ *
+ * WHAT SHIPS (built with -DARM_SIDE; step_check.py --dylib): the arm64 code of the two functions and of the two below
+ * them, out of the finished library, written as C instruction by instruction (a64run.py's reading) and run as one more
+ * side in every case and frame above. It must make the calls and give the bytes of the changed lifted C. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
@@ -53,7 +57,7 @@ void rt_dispatch(Cpu *c, u64 to) { rt_trap("a call by address"); }
 
 /* ---- the person, and what the models hand out ---- */
 #define PERSON_SZ 0x2000
-static u8 *person, *kept, *result[4];
+static u8 *person, *kept, *result[5];
 static _Alignas(64) u8 owner[0x100], first[0x1100], second[0x40], found[0x100], link[0x40], pool[0x40], slots[0x1000], attached[0x40],
     other[0x100], body[0x40];
 static u32 pool_words[8];
@@ -73,8 +77,8 @@ static struct {
 
 /* ---- the calls a side makes, and the goal it ends with ---- */
 typedef struct { u32 what; u64 a, b; } Call;
-static Call calls[4][64];
-static u32 ncalls[4], nth[16];
+static Call calls[5][64];
+static u32 ncalls[5], nth[16];
 static int side;
 static float goal_now[4];
 static void note(u32 what, u64 a, u64 b) {
@@ -129,8 +133,8 @@ void f_103ba50(Cpu *c) { m_103ba50(c->r[1], c->r[2], c->r[8], c->r[9]); leave(c,
 #define F_TURN 0x144b4fc60ull
 static _Alignas(64) u8 follower[0x200], route[0x600], seat[0x40], frame_of[0x40];
 static struct { u8 busy; float line[4], heading, pose[4], pose_w; } U;
-static float handed[4][4];
-static u32 handed_n[4];
+static float handed[5][4];
+static u32 handed_n[5];
 static u64 n_4dd11b0(u32 id) { note(21, id, 0); return U.busy; }
 static void n_4b4fda0(u64 self, u64 out, u32 at) { note(22, self - (u64)route, at); memcpy((void *)out, U.line, 16); }
 static u64 n_4d9f7c0(u32 id) { note(23, id, 0); return (u64)seat; }
@@ -163,6 +167,31 @@ void f_5f407b0(Cpu *c) { answer(c, sinf(c->x[0].f[0])); }
 void f_2e5b80(Cpu *c) { n_2e5b80((u32)c->r[1], c->r[2]); leave(c, c->r[0]); }
 
 #include "functions.h"
+
+#ifdef ARM_SIDE
+/* ---- the finished library's arm64 code (arm.c, written by step_check.py) ---- */
+u8 *DL;
+u64 a64_n[6];
+Cpu *a64_cpu;
+static u64 arm_guard = 0x5ca1ab1e0badc0deull, arm_runs;
+void a64_enter(u64 sp);
+void m_f_102ffa0(Cpu *c);
+void m_f_4b4fc60(Cpu *c);
+void a64_stop(const char *why) { printf("the arm64 code stopped: %s\n", why); fflush(stdout); ExitProcess(3); }
+void a64_divide(void) { a64_stop("a division"); }
+static int arm_map(const char *path) {
+  HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+  HANDLE m = f == INVALID_HANDLE_VALUE ? 0 : CreateFileMappingA(f, 0, PAGE_WRITECOPY, 0, 0, 0);
+  /* Its segments have the same offsets in the file as in memory; what the loader would bind is set here. */
+  DL = m ? MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0) : 0;
+  u8 *arm_stack = VirtualAlloc(0, 1 << 22, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!DL || !arm_stack) { printf("cannot map the library\n"); return 0; }
+  *(u8 **)(DL + ARM_IMG) = IMG;
+  if (ARM_GUARD) *(u64 **)(DL + ARM_GUARD) = &arm_guard;
+  a64_enter((u64)arm_stack + (1 << 22) - 0x1000);
+  return 1;
+}
+#endif
 
 /* ---- the image ---- */
 static const struct { u32 rva; void *to; } MODELS[] = {
@@ -323,6 +352,11 @@ static void cases(u64 n, float whole) {
     run_own(0);
     run_lifted(1, b_f_102ffa0);
     run_lifted(2, a_f_102ffa0);
+#ifdef ARM_SIDE
+    run_lifted(4, m_f_102ffa0);
+    arm_runs++;
+    CHECK(same_calls(2, 4) && !memcmp(result[2], result[4], PERSON_SZ), "case %llu: the library's arm64 code is not the changed lifted C (step %g)", i, step);
+#endif
     smoothed += smooth; steered += (S.flags & 1) != 0; zeroed += !smooth && !(S.flags & 1);
     /* own */
     float goal[4]; memcpy(goal, goal_now, 16);
@@ -373,8 +407,8 @@ static void rest(void) {
     float step = (float)ms[m] / 1000.0f;
     volatile float share = step * 18.0f;
     float goal[4] = {12.5f, -3.25f, 7.0f, 0.0f}, away[3][3];
-    u8 *state[3];
-    for (int s = 0; s < 3; s++) {
+    u8 *state[4];
+    for (int s = 0; s < 4; s++) {
       state[s] = malloc(PERSON_SZ);
       memset(state[s], 0, PERSON_SZ);
       M64(state[s] + 8) = (u64)owner;
@@ -396,6 +430,15 @@ static void rest(void) {
       float a = off(state[0], goal), b = off(state[1], goal);
       alike_own &= fabsf(a - b) <= 1e-4f * (a + b) + 1e-6f;
       alike_before &= !memcmp(state[1], state[2], PERSON_SZ);
+#ifdef ARM_SIDE
+      models_at_rest();
+      memcpy(S.goal[0], goal, 16); memcpy(S.goal[1], goal, 16);
+      memcpy(kept, state[3], PERSON_SZ);
+      run_lifted(4, m_f_102ffa0);
+      memcpy(state[3], result[4], PERSON_SZ);
+      arm_runs++;
+      CHECK(!memcmp(state[3], state[2], PERSON_SZ), "%d ms, frame %d: the library's arm64 code is not the changed lifted C", ms[m], f);
+#endif
     }
     printf("  %7d   %8.5f %8.5f %8.5f  %8.5f %8.5f %8.5f  %8.5f %8.5f %8.5f\n", ms[m], away[0][0], away[0][1], away[0][2], away[1][0], away[1][1], away[1][2],
            away[2][0], away[2][1], away[2][2]);
@@ -404,7 +447,7 @@ static void rest(void) {
     else CHECK(away[2][0] <= 2e-6f && away[2][1] <= 2e-6f && away[2][2] <= 2e-6f, "%d ms: after the change the point is not at its goal", ms[m]);
     if (ms[m] >= 112) CHECK(away[0][2] > 0.7f && away[1][2] > 0.7f, "%d ms: the title's code came to rest", ms[m]);
     if (ms[m] <= 100) CHECK(away[0][2] < 1e-3f && away[1][2] < 1e-3f, "%d ms: the title's code did not come to rest", ms[m]);
-    for (int s = 0; s < 3; s++) free(state[s]);
+    for (int s = 0; s < 4; s++) free(state[s]);
   }
 }
 
@@ -459,6 +502,11 @@ static void turn_cases(u64 n, float tenth) {
     turn_own(0);
     turn_lifted(1, b_f_4b4fc60);
     turn_lifted(2, a_f_4b4fc60);
+#ifdef ARM_SIDE
+    turn_lifted(4, m_f_4b4fc60);
+    arm_runs++;
+    CHECK(turn_same(2, 4), "turn case %llu: the library's arm64 code is not the changed lifted C (step %g)", i, step);
+#endif
     skipped += U.busy;
     CHECK(handed_n[0] == (U.busy ? 0u : 1u), "turn case %llu: the title's code handed on %u directions", i, handed_n[0]);
     CHECK(turn_same(0, 1), "turn case %llu: the lifted code differs from the title's (step %g)", i, step);
@@ -489,7 +537,7 @@ static void turn_rest(void) {
     float step = (float)ms[m] / 1000.0f, line = 0.6f, away[3][4];
     volatile float share = step * 10.0f;
     int alike_own = 1, alike_before = 1;
-    float h[3] = {line + 0.6981317f, line + 0.6981317f, line + 0.6981317f};
+    float h[4] = {line + 0.6981317f, line + 0.6981317f, line + 0.6981317f, line + 0.6981317f};
     for (int f = 0; f < FRAMES; f++) {
       for (int s = 0; s < 3; s++) {
         U.busy = 0; U.heading = h[s]; heading_dir(line, U.line);
@@ -500,6 +548,13 @@ static void turn_rest(void) {
       }
       alike_own &= M32(&h[0]) == M32(&h[1]);
       alike_before &= M32(&h[1]) == M32(&h[2]);
+#ifdef ARM_SIDE
+      U.busy = 0; U.heading = h[3]; heading_dir(line, U.line);
+      turn_lifted(4, m_f_4b4fc60);
+      h[3] = atan2f(-handed[4][0], handed[4][1]);
+      arm_runs++;
+      CHECK(M32(&h[3]) == M32(&h[2]), "turn, %d ms, frame %d: the library's arm64 code is not the changed lifted C", ms[m], f);
+#endif
     }
     printf("  %7d ", ms[m]);
     for (int s = 0; s < 3; s++) printf("  %8.3f %8.3f %8.3f %8.3f", away[s][0], away[s][1], away[s][2], away[s][3]);
@@ -513,13 +568,16 @@ static void turn_rest(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 4) { printf("step_check <image.exe> <cases> <seed>\n"); return 2; }
+  if (argc < 4) { printf("step_check <image.exe> <cases> <seed> [<library>]\n"); return 2; }
   u64 n = strtoull(argv[2], 0, 10);
   rng = strtoull(argv[3], 0, 10) * 0x9e3779b97f4a7c15ull | 1;
   if (!map(argv[1])) return 2;
+#ifdef ARM_SIDE
+  if (argc < 5 || !arm_map(argv[4])) return 2;
+#endif
   stack = VirtualAlloc(0, STACK_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   person = _aligned_malloc(PERSON_SZ, 64); kept = _aligned_malloc(PERSON_SZ, 64);
-  for (int s = 0; s < 4; s++) result[s] = _aligned_malloc(PERSON_SZ, 64);
+  for (int s = 0; s < 5; s++) result[s] = _aligned_malloc(PERSON_SZ, 64);
   M64(first + 0x10b8) = (u64)second;
   float whole = whole_step();
   volatile float below_it = nextafterf(whole, 0) * 18.0f;
@@ -532,6 +590,9 @@ int main(int argc, char **argv) {
   CHECK(tenth > 0.0999f && tenth < 0.1001f, "no step is the whole turn");
   turn_cases(n / 4 + 1, tenth);
   turn_rest();
+#ifdef ARM_SIDE
+  printf("what ships: the library's arm64 code of both functions ran in %llu cases and frames beside the changed lifted C\n", arm_runs);
+#endif
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;
 }

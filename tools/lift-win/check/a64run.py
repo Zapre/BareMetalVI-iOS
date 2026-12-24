@@ -30,6 +30,7 @@ import concurrent.futures as cf
 import os
 import pickle
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -809,6 +810,19 @@ class Dylib:
         self.of = {n[1:]: a for a, n in self.at}
         self.end = {n[1:]: b for (a, n), (b, _) in zip(self.at, self.at[1:])}
 
+    def island(self, t):
+        """Where the linker's island at `t` goes (adrp x16; add x16; br x16), or None when that is not what is there.
+        One symbol can stand in front of several islands, so they are read from the file: its code is at the same
+        offset there as in memory."""
+        with open(self.path, 'rb') as f:
+            f.seek(t)
+            adrp, add, br = struct.unpack('<III', f.read(12))
+        if adrp & 0x9f00001f != 0x90000010 or add & 0xffc003ff != 0x91000210 or br != 0xd61f0200:
+            return None
+        page = (adrp >> 5 & 0x7ffff) << 2 | adrp >> 29 & 3
+        page -= (page & 1 << 20) << 1
+        return (t & ~0xfff) + (page << 12) + (add >> 10 & 0xfff)
+
     def disassemble(self, names):
         out = {}
         names = sorted(names)
@@ -856,6 +870,10 @@ def translate(dl, name, code, unknown, cost):
         far = re.fullmatch(r'(.*)\.thunk\.\d+', n)     # the linker's island to a far function: x16 and a branch
         if far and at == t:
             n, at = far[1], t
+        elif far and dl.island(t) is not None:          # a later island behind the same name: read where it goes
+            to = dl.island(t)
+            n, at = owner(dl, to)
+            far, t = None, to
         if t in dl.stubs or (far and n not in dl.of):
             i = dl.stubs.get(t, n)
             if i not in IMPORTS:
