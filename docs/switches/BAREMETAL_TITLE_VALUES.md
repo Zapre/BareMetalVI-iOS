@@ -58,7 +58,7 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `stream_dist_a`, `stream_dist_b` | 2 | How much farther away than it is an object counts when it is to be loaded: `4` loads less |
 | `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](../switches.md) made of its 3,977 MiB. With [`BAREMETAL_STREAM_GROW`](BAREMETAL_STREAM_GROW.md) the larger of the two counts, and `tex_budget=title` ends the growth |
 | `meters` | 16 | Channels each loudness meter of the sound mixer measures: `0` leaves its filters out. The sound itself does not pass through them; what reads the loudness (the automatic volume) sees the last one |
-| `voices` | 235 | Sounds that are mixed at once |
+| `voices` | 235 | Sounds that are mixed at once, the loudest first; the others run on unheard. Not below some 100: with `32` nearly everything between two lines of speech is gone (see [Measured](#measured)) |
 | `voice_budget` | 1500 | What they may cost together |
 | `sound_low_now`, `sound_mask` | 0, 0 | `1` and `3` together: a sound gets its full update every fourth time (`7`: every eighth). The title clears the mask in every frame, so it works only while it is held here. `1` as the mask takes other paths that never run in this build |
 
@@ -141,6 +141,13 @@ against their mean):
 
 The draws and dispatches are sure. The energy is not: windows with the same work differ by up to 60 %, and most
 sets had one window. The names that are not here have not been measured.
+
+`voices` was tried again on the phone on 23 and 24 December 2026 for what is heard. In the yard at the start, with nothing
+else changed, `32` took the title from about 1,250 packets of sound a second to 82 and the loudest moment of a second from
+-37 to -48 dB; both came back with `voices=title`. The yard mixes 194 sounds with all its people, 85 with a quarter of
+them, 68 without any. In play, seconds under -40 dB were 19 % of 559 with `32` and 2 % of the next 819 with all (not the
+same places). 1,250 packets a second are 6 to 7 % of a slow core, but the thread that decodes them has to get one: see `sound`
+of `BAREMETAL_THREAD_CLASSES`.
 
 A frame's look at 25 values takes under 0.1 µs on a PC, 0.5 µs when none of them is in its caches, 0.9 µs when all
 have to be written as well (`title_values::hold::tests::cost`). The look for the meters (`meters`, every 60 frames)

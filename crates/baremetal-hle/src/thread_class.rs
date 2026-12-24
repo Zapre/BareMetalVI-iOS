@@ -38,7 +38,8 @@ pub(crate) enum Class {
     /// The next four only with `path` ([`on_path`]). What the submit thread or the frame waits for: right under
     /// the submit thread.
     Path,
-    /// The title's audio mixer, in a class of its own: it has a deadline and takes 70 to 80% of a core.
+    /// The title's audio mixer, in a class of its own: it has a deadline and takes 70 to 80% of a core. With the
+    /// word `sound` ([`of_sound_decoder`]) the thread that decodes what it mixes as well.
     Audio,
     /// The title's job workers.
     Jobs,
@@ -163,6 +164,35 @@ fn streaming() -> bool {
     static STREAMS: LazyLock<bool> =
         LazyLock::new(|| streaming_of(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref()));
     *STREAMS
+}
+
+/// The class of the thread that decodes the title's sounds (`modules::apu`) by the switch's words (`raw`): with
+/// `sound` the mixer's, which plays silence where a packet comes too late; without it the thread is left alone.
+///
+/// That thread was level with the title's job workers. In eleven recordings of the phone's scheduler (23 and 24
+/// December 2026) it worked for 0.5 to 7.5% of the time; in ten of them it stood ready without a core for 12 to
+/// 47%, up to 152 ms on end. With all of the title's sounds mixed (24 December, build 2000, 819 s) it was in
+/// packets for 80% of the time and more in 169 s: 351 us for each and 2,500 a second, against 63 us otherwise and
+/// 7,400 a second when it had a core.
+pub(crate) fn of_sound_decoder(raw: Option<&str>) -> Option<Class> {
+    raw.is_some_and(|v| baremetal_core::switches::has_word(v, "sound")).then_some(Class::Audio)
+}
+
+/// Decoding threads that asked for their class.
+#[cfg(test)]
+pub(crate) static SOUND_DECODERS: AtomicUsize = AtomicUsize::new(0);
+
+/// For the thread that decodes the title's sounds, as it starts: puts it in its class ([`of_sound_decoder`]) and
+/// gives the name of that.
+pub(crate) fn sound_decoder() -> Option<&'static str> {
+    #[cfg(test)]
+    SOUND_DECODERS.fetch_add(1, Relaxed);
+    if !on() {
+        return None;
+    }
+    let class = of_sound_decoder(baremetal_core::switches::THREAD_CLASSES.var().ok().as_deref())?;
+    apply(class);
+    Some(class.name())
 }
 
 /// Reads that wait before a storage worker is raised: fewer are done before it matters.
@@ -609,6 +639,30 @@ mod tests {
         assert_eq!(on_path_with(Some(JOBS), 2, true, false), Some(Class::JobsUnderLoading));
         assert_eq!(on_path_with(Some(JOBS), 2, false, false), Some(Class::Jobs), "off: as before");
         assert_eq!(on_path_with(Some(JOBS), 15, true, true), Some(Class::Audio));
+    }
+
+    /// With `sound` the thread that decodes the title's sounds goes over the job workers, whatever the other words
+    /// are, and no higher than the mixer; without it nothing changes.
+    #[test]
+    fn the_sound_decoder_stands_with_the_mixer() {
+        for (raw, raised) in [
+            (Some("io,path,sound"), true),
+            (Some("sound"), true),
+            (Some("io, path , load, streaming, Sound"), true),
+            (Some("io,path"), false),
+            (Some("sounds"), false),
+            (Some("0"), false),
+            (None, false),
+        ] {
+            assert_eq!(of_sound_decoder(raw).is_some(), raised, "{raw:?}");
+        }
+        let decoder = of_sound_decoder(Some("io,path,sound")).unwrap();
+        let jobs = [on_path_with(Some(JOBS), 2, false, false), on_path_with(Some(JOBS), 2, true, false)];
+        for io in [false, true] {
+            assert!(jobs.iter().all(|j| base(decoder, io) > base(j.unwrap(), io)));
+            assert_eq!(level(decoder, io), level(on_path(Some(JOBS), 15).unwrap(), io), "the mixer's");
+            assert!(base(decoder, io) < base(Class::Path, io), "under what the frame waits for");
+        }
     }
 
     /// The mixer keeps its class for itself, whatever the words.

@@ -70,7 +70,7 @@ super::switches! {
     TEST_TITLES: List = "config, else none", Host, Stable, Value,
         "Other title folders scanned beside the game folder when a command gets no paths (OS path-list separator)";
     THREAD_CLASSES: List = "on on iOS, else off", Host, Experimental, Value,
-        "Thread QoS: io (no I/O throttle, pack cache), path (frame's waits first, 2027-01-06), load (reads by need), streaming; 0";
+        "Thread QoS: io (no I/O throttle), path (frame's waits first, 2027-01-06), load (reads by need), streaming, sound; 0";
     THREAD_LOAD: Int = "30 on iOS, else off", Host, Diagnostic, Value,
         "Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too";
     TITLE_QOS: Enum = "off", Host, Experimental, Value,
