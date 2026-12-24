@@ -87,7 +87,7 @@ struct World {
 impl World {
     fn new(follow: f32, walks: f32) -> World {
         let mut things = Vec::new();
-        for i in -12..40 {
+        for i in -5..16 {
             for side in [-1.0f32, 1.0] {
                 let r = hash(i, side as i32);
                 // Houses on both sides of a street along y.
@@ -340,6 +340,64 @@ impl Picture {
         (out, beyond as f32 / (SIZE[0] * SIZE[1]) as f32, 4.0)
     }
 
+    /// One over the distance, spread over `radius` texels to each side: near things reach out.
+    fn spread(&self, radius: usize) -> Vec<f32> {
+        let mut along = vec![0.0; self.near.len()];
+        let r = radius as isize;
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let mut sum = 0.0;
+                for k in -r..=r {
+                    let at = (x as isize + k).clamp(0, SIZE[0] as isize - 1) as usize;
+                    sum += self.near[y * SIZE[0] + at];
+                }
+                along[y * SIZE[0] + x] = sum / (2 * r + 1) as f32;
+            }
+        }
+        let mut out = vec![0.0; self.near.len()];
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let mut sum = 0.0;
+                for k in -r..=r {
+                    let at = (y as isize + k).clamp(0, SIZE[1] as isize - 1) as usize;
+                    sum += along[at * SIZE[0] + x];
+                }
+                out[y * SIZE[0] + x] = sum / (2 * r + 1) as f32;
+            }
+        }
+        out
+    }
+
+    /// Turned round the player with what a GPU has (`turn::read_round`): `near` is one over the
+    /// distance, spread, of the title's picture (not of the moment shown).
+    fn turned_soft(&self, rows: &[[f32; 4]; 3], near: &[f32]) -> (Picture, f32, f32) {
+        let mut out = Picture::new();
+        let mut beyond = 0usize;
+        let near_at = |q: [f32; 2]| {
+            let x = ((q[0].clamp(0.0, 1.0) * SIZE[0] as f32) as usize).min(SIZE[0] - 1);
+            let y = ((q[1].clamp(0.0, 1.0) * SIZE[1] as f32) as usize).min(SIZE[1] - 1);
+            near[y * SIZE[0] + x]
+        };
+        for y in 0..SIZE[1] {
+            for x in 0..SIZE[0] {
+                let uv = [
+                    (x as f32 + 0.5) / SIZE[0] as f32,
+                    (y as f32 + 0.5) / SIZE[1] as f32,
+                ];
+                let q = turn::read_round(rows, uv, near_at).unwrap_or(uv);
+                let (places, count) = taps(q);
+                let mut c = [0.0; 3];
+                for place in &places[..count] {
+                    c = add(c, self.at(*place), 1.0 / count as f32);
+                }
+                out.colour[y * SIZE[0] + x] = c;
+                beyond += usize::from(count > 1);
+            }
+        }
+        let all = (SIZE[0] * SIZE[1]) as f32;
+        (out, beyond as f32 / all, 1.0 + turn::ROUNDS as f32)
+    }
+
     /// Against the true picture: the mean squared difference, and the share of pixels plainly
     /// wrong (off by more than 0.08).
     fn against(&self, truth: &Picture) -> (f64, f64) {
@@ -484,6 +542,8 @@ struct Setup {
     pictures: Option<String>,
     /// Every how many pictures shown one is drawn and compared.
     every: u32,
+    /// How far the distances are spread for the turn round the player (texels of this picture).
+    spread: usize,
 }
 
 /// The title's frames for a scene: `learn` seconds of looking around first, then the scene.
@@ -632,7 +692,7 @@ fn run(setup: &Setup, scene: &Scene) {
             (scene.stick)(t - LEARN)
         }
     };
-    let mut ways: [Measure; 3] = Default::default();
+    let mut ways: [Measure; 4] = Default::default();
     let (mut handed, mut came) = (0, 0);
     let (mut now, mut next_shown) = (0.0f64, 0.6f64);
     let mut believed_at = None;
@@ -721,6 +781,17 @@ fn run(setup: &Setup, scene: &Scene) {
             Some(_) => today.turned_round(&view, &turned_view),
             None => (today.clone(), 0.0, 1.0),
         };
+        // Round the player with what the GPU has: the distances of the title's own picture, spread.
+        let (soft, beyond_soft, read_soft) = match &lead {
+            Some(_) => {
+                let near = world
+                    .draw(&picture.view, picture.world)
+                    .spread(setup.spread);
+                today.turned_soft(&turn::rows_round(&view, by, scene.follow), &near)
+            }
+            None => (today.clone(), 0.0, 1.0),
+        };
+        ways[3].add(&soft, &wished, &as_turned, beyond_soft, read_soft);
         ways[0].add(&today, &wished, &today, 0.0, 1.0);
         ways[1].add(&rigid, &wished, &as_turned, beyond, read);
         ways[2].add(&round, &wished, &as_turned, beyond_round, read_round);
@@ -732,7 +803,7 @@ fn run(setup: &Setup, scene: &Scene) {
             save(
                 folder,
                 scene.name,
-                &[&today, &rigid, &round, &as_turned, &wished],
+                &[&today, &rigid, &round, &soft, &as_turned, &wished],
             );
             saved = true;
         }
@@ -754,7 +825,8 @@ fn run(setup: &Setup, scene: &Scene) {
         said.off_deg,
         said.ahead_deg
     );
-    for (name, way) in ["today", "turn", "turn, round"].iter().zip(&ways) {
+    let names = ["today", "turn", "round, exact", "round, soft"];
+    for (name, way) in names.iter().zip(&ways) {
         let n = f64::from(way.pictures.max(1));
         let (off, delay) = way.behind(&shifted);
         let answers = way
@@ -814,6 +886,7 @@ fn main() {
         seconds: number("seconds", 14.0),
         pictures: value("pictures"),
         every: number("every", 3.0).max(1.0) as u32,
+        spread: number("spread", 6.0) as usize,
     };
     let mean = setup.times.iter().sum::<f64>() / setup.times.len() as f64;
     println!(

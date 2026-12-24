@@ -151,6 +151,36 @@ fn a_turned_picture_reads_where_the_turned_camera_looks() {
     assert!((angles(&high)[1] - by).abs() < 1e-5 && high.is_sound());
 }
 
+/// Round what the camera follows: that stays in its place, and what is far turns as before.
+#[test]
+fn round_the_player_what_is_followed_stays_and_what_is_far_turns() {
+    let seen = camera([3.0, -2.0, 1.5], 0.4, 0.0);
+    let (by, follow) = ([4.0f32.to_radians(), 0.0], 2.7);
+    let round = rows_round(&seen, by, follow);
+    // The player, in the middle of the picture and `follow` away, wherever the search begins.
+    let player = read_round(&round, [0.5, 0.5], |_| 1.0 / follow).expect("in front");
+    assert!(
+        (player[0] - 0.5).abs() < 2e-3 && (player[1] - 0.5).abs() < 2e-3,
+        "{player:?}"
+    );
+    // The sky.
+    let far = read_round(&round, [0.3, 0.6], |_| 0.0).expect("in front");
+    let plain = read_at(&rows(&seen, by), [0.3, 0.6]).expect("in front");
+    assert!((far[0] - plain[0]).abs() < 1e-5 && (far[1] - plain[1]).abs() < 1e-5);
+    // And against the cameras themselves: a point of the world, seen by both.
+    let to = turned(&seen, by);
+    let pivot = seen.point([0.5, 0.5], follow);
+    let eye: [f32; 3] = std::array::from_fn(|i| pivot[i] + to.back[i] * follow);
+    let to = View { eye, ..to };
+    let point = seen.point([0.7, 0.4], 9.0);
+    let (uv, distance) = to.project(point);
+    let read = read_round(&round, uv, |_| 1.0 / distance).expect("in front");
+    assert!(
+        (read[0] - 0.7).abs() < 1e-3 && (read[1] - 0.4).abs() < 1e-3,
+        "{read:?}"
+    );
+}
+
 #[test]
 fn beyond_the_edge_the_picture_is_mirrored_and_soft() {
     assert_eq!(taps([0.3, 0.7]).1, 1);
@@ -212,7 +242,8 @@ fn the_picture_turns_with_the_stick_within_two_pictures() {
     let half_a_degree = 0.5f64.to_radians();
     let ours = first(&|s| (s.1 + s.2 - rest).abs() > half_a_degree).expect("it turns");
     let titles = first(&|s| (s.1 - rest).abs() > half_a_degree).expect("the title turns");
-    assert!(ours <= 2.0 * SHOWN + 0.07, "{ours}");
+    // The stick is beyond the title's dead zone at once here, so: the next picture, or the one after.
+    assert!(ours <= 2.0 * SHOWN + 0.005, "{ours}");
     assert!(titles > 0.4, "{titles}");
     // And the same way as the title will.
     let at = run.shown.iter().find(|s| s.0 > 8.2).expect("pictures");
@@ -238,11 +269,15 @@ fn a_turn_stays_within_its_share_of_the_picture() {
 #[test]
 fn a_camera_that_moves_by_itself_is_left_alone() {
     let learned = PHONE.play(Late::Turn { share: SHARE }, 6.0, looking);
+    // The stick is let go of: what the looking around left is taken back.
+    let rest = PHONE.play_on(learned, 2.0, |_| 0.0);
+    assert!(rest.shown.iter().any(|s| s.2 != 0.0));
+    assert!(rest.turn.believed());
     let film = Title { own: 0.05, ..PHONE };
-    let run = film.play_on(learned, 5.0, |_| 0.0);
-    // The first second and a half lets go of what the looking around left.
-    assert!(run.shown.iter().filter(|s| s.0 > 7.5).all(|s| s.2 == 0.0));
-    assert!(run.shown.iter().any(|s| s.2 != 0.0));
+    let run = film.play_on(rest, 5.0, |_| 0.0);
+    // The rule still holds, the title's cameras are far ahead of its pictures, and nothing turns.
+    assert!(run.turn.believed());
+    assert!(run.shown.len() > 100 && run.shown.iter().all(|s| s.2 == 0.0));
 }
 
 /// The stick is moved in a film, or in a menu the title draws over its world: the camera does not

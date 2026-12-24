@@ -151,6 +151,45 @@ pub fn read_at(rows: &[[f32; 3]; 3], uv: [f32; 2]) -> Option<[f32; 2]> {
     (w > 1.0e-4).then(|| [of(&rows[0]) / w, of(&rows[1]) / w])
 }
 
+/// [`rows`] for a camera that goes round what it follows, `follow` ahead of it, as the title's does
+/// on foot and in a car: with a fourth number in each row for one over a point's distance
+/// ([`super::view::Rows`]). What stands where the camera looks stays where it is in the picture;
+/// what is far turns as in [`rows`].
+pub fn rows_round(seen: &View, by: [f32; 2], follow: f32) -> [[f32; 4]; 3] {
+    let to = turned(seen, by);
+    let pivot: [f32; 3] = std::array::from_fn(|i| seen.eye[i] - seen.back[i] * follow);
+    let eye = std::array::from_fn(|i| pivot[i] + to.back[i] * follow);
+    View { eye, ..to }.rows_to(seen)
+}
+
+/// How often [`read_round`] asks for a distance.
+pub const ROUNDS: usize = 2;
+
+/// Where [`rows_round`] reads the point `uv`. That depends on how far away the point is, which is
+/// known only where it is read: `near` gives one over the distance at a place of the title's
+/// picture, and the place is sought in [`ROUNDS`] rounds from the point itself, so that what is near
+/// keeps its shape.
+///
+/// A trial, measured by `examples/smooth_turn.rs` and not drawn by the GPU: it is 3 to 5 dB nearer
+/// to the title's own picture than [`rows`], but beside a near thing, where the picture holds
+/// nothing of what comes into view, it bends and smears what is there.
+pub fn read_round(
+    rows: &[[f32; 4]; 3],
+    uv: [f32; 2],
+    near: impl Fn([f32; 2]) -> f32,
+) -> Option<[f32; 2]> {
+    let read = |near: f32| {
+        let of = |r: &[f32; 4]| r[0] * uv[0] + r[1] * uv[1] + r[2] + r[3] * near;
+        let w = of(&rows[2]);
+        (w > 1.0e-4).then(|| [of(&rows[0]) / w, of(&rows[1]) / w])
+    };
+    let mut q = read(near(uv))?;
+    for _ in 0..ROUNDS {
+        q = read(near(q))?;
+    }
+    Some(q)
+}
+
 /// So many readings make a point beyond the picture's edge.
 pub const TAPS: usize = 5;
 /// How far apart they lie, in units of how far beyond the edge the point is.
