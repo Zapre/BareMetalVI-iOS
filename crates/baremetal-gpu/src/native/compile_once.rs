@@ -51,6 +51,15 @@ pub struct Free {
     pub file_system: Option<u64>,
 }
 
+impl Free {
+    /// The room that is really there. The figure for important use is no room: on 22 to 24 December 2026 it stood 55 GB
+    /// above the file system's, which fell from 56 to 7 GB while iOS cleared none of the difference. It counts only
+    /// where the file system does not tell.
+    pub fn really_empty(&self) -> Option<u64> {
+        self.file_system.or(self.important)
+    }
+}
+
 /// How far the stage got: the key of what it made, the list's hash, and the next creation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Progress {
@@ -109,12 +118,12 @@ pub(crate) fn key(manifest: &[u8], build: &str, os: &str) -> String {
 }
 
 /// Whether there is room for a batch that adds `batch` bytes: the stage's files (`written`) stay
-/// within `budget`, and the phone keeps `keep_free` free (unknown free space: no stop for it).
-pub(crate) fn room(free: Option<u64>, keep_free: u64, written: u64, budget: u64, batch: u64) -> Result<(), &'static str> {
+/// within `budget`, and `keep_free` stays really empty on the phone (unknown free space: no stop for it).
+pub(crate) fn room(free: Free, keep_free: u64, written: u64, budget: u64, batch: u64) -> Result<(), &'static str> {
     if written.saturating_add(batch) > budget {
         return Err("the stage's archive files would pass their budget");
     }
-    if free.is_some_and(|f| f < keep_free.saturating_add(batch)) {
+    if free.really_empty().is_some_and(|f| f < keep_free.saturating_add(batch)) {
         return Err("the phone's free space would fall under the limit");
     }
     Ok(())
@@ -431,7 +440,7 @@ pub fn run(library_cache: &std::path::Path, os: &str, free: &dyn Fn() -> Free) -
         let per = added_all.checked_div(compiled_all).unwrap_or(GUESS_BYTES);
         let held: u64 = once::files(library_cache).iter().map(|f| f.1).sum();
         let space = free();
-        if let Err(why) = room(space.important.or(space.file_system), limits.keep_free, held, limits.archive_bytes, per * batch.len() as u64) {
+        if let Err(why) = room(space, limits.keep_free, held, limits.archive_bytes, per * batch.len() as u64) {
             stopped = why;
             break;
         }
@@ -524,7 +533,7 @@ pub fn run(library_cache: &std::path::Path, os: &str, free: &dyn Fn() -> Free) -
             archive_kb_added = added >> 10,
             kb_per_compiled = added.checked_div(compiled).map_or(0, |b| b >> 10),
             stage_files_mb = (held + added) >> 20,
-            free_gb = gb(space.important.or(space.file_system)),
+            free_gb = gb(space.really_empty()),
             secs = started.elapsed().as_secs(),
             "compile once: a batch made and its archive file written"
         );
@@ -601,12 +610,26 @@ mod tests {
     fn a_batch_goes_ahead_only_within_the_budget_and_the_free_space_kept() {
         let gib = 1u64 << 30;
         let batch = 128 << 20;
-        assert_eq!(room(Some(80 * gib), 6 * gib, gib, 4 * gib, batch), Ok(()));
-        assert!(room(Some(80 * gib), 6 * gib, 4 * gib - batch + 1, 4 * gib, batch).is_err(), "the budget");
-        assert!(room(Some(6 * gib + batch - 1), 6 * gib, 0, 4 * gib, batch).is_err(), "the free space");
-        assert_eq!(room(Some(6 * gib + batch), 6 * gib, 0, 4 * gib, batch), Ok(()));
-        assert_eq!(room(None, 6 * gib, 0, 4 * gib, batch), Ok(()), "free space unknown");
-        assert!(room(None, 0, 0, 0, batch).is_err(), "a budget of 0 makes nothing");
+        let empty = |bytes| Free { important: None, file_system: Some(bytes) };
+        assert_eq!(room(empty(80 * gib), 6 * gib, gib, 4 * gib, batch), Ok(()));
+        assert!(room(empty(80 * gib), 6 * gib, 4 * gib - batch + 1, 4 * gib, batch).is_err(), "the budget");
+        assert!(room(empty(6 * gib + batch - 1), 6 * gib, 0, 4 * gib, batch).is_err(), "the free space");
+        assert_eq!(room(empty(6 * gib + batch), 6 * gib, 0, 4 * gib, batch), Ok(()));
+        assert_eq!(room(Free::default(), 6 * gib, 0, 4 * gib, batch), Ok(()), "free space unknown");
+        assert!(room(Free::default(), 0, 0, 0, batch).is_err(), "a budget of 0 makes nothing");
+    }
+
+    /// The phone on 24 December 2026: 7.13 GB really empty, 61.70 GB by iOS's word. By that word the stage would have
+    /// written its 4 GB and left 3 for the game.
+    #[test]
+    fn the_stage_goes_by_the_room_that_is_really_empty_not_by_what_ios_could_clear() {
+        let mb = 1_000_000;
+        let keep = baremetal_metal::once::Limits::parse("").keep_free;
+        let phone = Free { important: Some(61_700 * mb), file_system: Some(7_130 * mb) };
+        assert!(room(phone, keep, 0, 4 << 30, 128 << 20).is_err());
+        assert_eq!(room(Free { file_system: Some(9_000 * mb), ..phone }, keep, 0, 4 << 30, 128 << 20), Ok(()));
+        // The file system does not tell: iOS's word is better than none.
+        assert_eq!(room(Free { file_system: None, ..phone }, keep, 0, 4 << 30, 128 << 20), Ok(()));
     }
 
     #[test]
