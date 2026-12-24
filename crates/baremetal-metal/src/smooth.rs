@@ -24,7 +24,7 @@ use baremetal_backend::smooth::pace::STEP;
 use baremetal_backend::smooth::rules::Rules;
 use baremetal_backend::smooth::turn;
 use baremetal_backend::smooth::view::View;
-use baremetal_backend::smooth::warp::{Flow, ONE_SHOT, TWO_SHOTS, Warp};
+use baremetal_backend::smooth::warp::{CONTRADICTS, Flow, ONE_SHOT, TWO_SHOTS, Warp};
 use baremetal_backend::smooth::{FOLLOW, Settings};
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -131,10 +131,10 @@ struct Tally {
     fit: Option<Fit>,
     /// Of the texels looked at that were not outside before: the share whose movement does not
     /// explain the title's two pictures, and the shares of them that the picture before hides and
-    /// that move by themselves (the rest only looks different). For how many pictures so few were
-    /// explained that the presenter takes the two for two shots, and for how many it carries them
-    /// by the camera alone.
-    unexplained: [f32; 3],
+    /// that move by themselves (the rest only looks different), and the share that speaks against the
+    /// camera. How many pictures the presenter takes for two shots, and how many it carries by the
+    /// camera alone.
+    unexplained: [f32; 4],
     shots: u32,
     unlike: u32,
 }
@@ -362,8 +362,9 @@ impl Sample {
 
     /// Once the GPU has written them: what they say of the camera, and of those that were not
     /// outside before the share whose movement does not explain the pictures, the share the picture
-    /// before hides, and the share that moves by itself and is not explained.
-    fn fit(&self, rules: Rules) -> (Option<Fit>, [f32; 3]) {
+    /// before hides, the share that moves by itself and is not explained, and the share that speaks
+    /// against the camera.
+    fn fit(&self, rules: Rules) -> (Option<Fit>, [f32; 4]) {
         let [width, height] = self.size;
         let rows = self.rows.0.contents().cast::<[u16; 4]>();
         // SAFETY: the shared buffer holds `ROWS` rows of texels of four 16-bit floats and nothing
@@ -385,8 +386,9 @@ impl Sample {
             let cell = [0, 1].map(|i| (was[i] * size[i] as f32).floor() as i32);
             grown > 0.0 && (0..2).all(|i| (edge..size[i] - edge).contains(&cell[i]))
         });
-        let (mut all, mut not, mut hidden, mut moving) = (0, 0, 0, 0);
+        let (mut all, mut not, mut hidden, mut moving, mut against) = (0, 0, 0, 0, 0);
         for (_, flow) in inside {
+            against += i32::from(flow.against(size));
             all += 1;
             not += i32::from(!flow.explained());
             hidden += i32::from(flow.hidden);
@@ -395,7 +397,7 @@ impl Sample {
         let fit = fit(flows, size, &self.used, &self.judged);
         (
             fit,
-            [not, hidden, moving].map(|n| n as f32 / all.max(1) as f32),
+            [not, hidden, moving, against].map(|n| n as f32 / all.max(1) as f32),
         )
     }
 }
@@ -574,8 +576,11 @@ impl Hub {
                 } else {
                     ONE_SHOT
                 };
-                tally.shots += u32::from(explained.is_some_and(|e| e < two));
-                tally.unlike += u32::from(explained.is_some_and(|e| e >= two && e < ONE_SHOT));
+                let wrong = told.is_some_and(|t| t.1[3] > CONTRADICTS) && self.rules.camera;
+                let unlike = explained.is_some_and(|e| e < ONE_SHOT);
+                let flat = explained.is_some_and(|e| e < two) || unlike && wrong;
+                tally.shots += u32::from(flat);
+                tally.unlike += u32::from(unlike && !flat);
             });
             // SAFETY: Metal keeps the block until it has run.
             unsafe { cb.addCompletedHandler(&*done as *const _ as *mut _) };
@@ -607,7 +612,8 @@ impl Hub {
             interval_ms = interval, lead_ms = lead,
             camera = state.believed, moved_px = fit[0], unexplained_px = fit[1], follow_m = state.follow,
             unlike_percent = (t.unexplained[0] * 100.0).round(), hidden_percent = (t.unexplained[1] * 100.0).round(),
-            moving_percent = (t.unexplained[2] * 100.0).round(), two_shots = t.shots, by_camera = t.unlike,
+            moving_percent = (t.unexplained[2] * 100.0).round(),
+            against_percent = (t.unexplained[3] * 100.0).round(), two_shots = t.shots, by_camera = t.unlike,
             draw_ms = ?t.draw.ms(), wait_ms = ?t.wait.ms(), take_ms = ?t.take.ms(),
             "smooth: shown"
         );

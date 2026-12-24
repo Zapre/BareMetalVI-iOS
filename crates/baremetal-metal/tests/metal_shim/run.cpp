@@ -7,7 +7,8 @@
 //        then Carry (16 floats) of the newer and of the older and Moment (4 floats) of the picture
 //        made, and the interface plane (4 floats a texel)
 //   out: the flow of each of the three (4 floats a texel), marks, the count after them and
-//        the tiles after that (uint), closed marks (uint), ways and what is known of them (4 floats a texel each), the
+//        the tiles and the last word after that (uint), closed marks (uint), ways and what is
+//        known of them (4 floats a texel each), the
 //        picture made, the one made if they are of one shot, and the one shown (4 floats a texel each)
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
@@ -72,7 +73,7 @@ int main(int count, char **args) {
     take(in, over, pixels * sizeof(float4));
 
     int w = int(size[0]), h = int(size[1]), pw = int(size[2]), ph = int(size[3]);
-    size_t words = n + 1 + size_t(tiles_of(w)) * tiles_of(h);
+    size_t words = n + 1 + size_t(tiles_of(w)) * tiles_of(h) + 1;
     uint *marks = room<uint>(words), *closed = room<uint>(n);
     float4 *way = room<float4>(n), *known = room<float4>(n);
     float4 *made = room<float4>(pixels), *one_shot = room<float4>(pixels), *shown = room<float4>(pixels);

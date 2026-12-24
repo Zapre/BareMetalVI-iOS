@@ -33,6 +33,8 @@ constant float ONE_SHOT = 0.82;
 constant float INSIDE = 0.4;
 constant float TWO_SHOTS = 0.35;
 constant float2 OWN = float2(1.0, 3.0);
+constant float AGAINST = 24.0;
+constant float CONTRADICTS = 0.33;
 constant float HERE = 1.5;
 constant int STEPS = 4;
 constant float STRAY = 4.0;
@@ -121,11 +123,15 @@ static Flow taken_as(Flow f, int shots) {
     return f;
 }
 
+/// `far`.
+static float far_of(float2 v, int2 size) {
+    float x = v.x, y = v.y * (float(size.y) / float(size.x));
+    return sqrt(x * x + y * y) * 640.0;
+}
+
 /// `Flow::moves`.
 static float moves_of(Flow f, int2 size) {
-    float high = float(size.y) / float(size.x);
-    float x = f.own.x, y = f.own.y * high;
-    return clamp((sqrt(x * x + y * y) * 640.0 - OWN.x) / (OWN.y - OWN.x), 0.0, 1.0);
+    return clamp((far_of(f.own, size) - OWN.x) / (OWN.y - OWN.x), 0.0, 1.0);
 }
 
 /// `Image::at`.
@@ -195,6 +201,11 @@ static int2 cell_at(float2 p, int2 size) {
 /// `Field::tiles`, for one side.
 static int tiles_of(int cells) {
     return (cells + TILE - 1) / TILE;
+}
+
+/// The last word of the grid: the texels that speak against the camera (`Field::asked`).
+static int against_at(int2 size) {
+    return size.x * size.y + 1 + tiles_of(size.x) * tiles_of(size.y);
 }
 
 static float tile_in(device const uint *marks, int2 size, int x, int y) {
@@ -388,8 +399,8 @@ kernel void smooth_clear(device uint *marks [[buffer(0)]], uint at [[thread_posi
 }
 
 /// `Field::shots`: 0 for one shot, 1 for one shot of unlike pictures (carried by the camera alone), 2
-/// for two shots. `count`: what `smooth_ask` counted.
-static int shots_of(uint count, int2 size, float rules) {
+/// for two shots. `count` and `against`: what `smooth_ask` counted.
+static int shots_of(uint count, uint against, int2 size, float rules) {
     int asked = ((size.x + ASKED / 2 - 1) / ASKED) * ((size.y + ASKED / 2 - 1) / ASKED);
     float inside = float(count & 65535), explained = float(count >> 16);
     bool unalike = explained < ONE_SHOT * inside;
@@ -397,7 +408,7 @@ static int shots_of(uint count, int2 size, float rules) {
     if (!rule_has(rules, 2)) {
         return unalike || few ? 2 : 0;
     }
-    if (few || explained < TWO_SHOTS * inside) {
+    if (few || explained < TWO_SHOTS * inside || (unalike && float(against) > CONTRADICTS * inside)) {
         return 2;
     }
     return unalike ? 1 : 0;
@@ -428,9 +439,9 @@ static float trust_of(texture2d<float, access::read> older, constant Carry &befo
 }
 
 /// `Field::asked`: the word after the grid counts, of the texels asked, those that were not outside
-/// before, and in its upper half those of them whose movement is explained. One thread for each
-/// texel asked; `before` is the way to the camera of the frame before, whether its picture helps or
-/// not.
+/// before, and in its upper half those of them whose movement is explained. The last word of all
+/// counts those of them that speak against the camera (`Flow::against`). One thread for each texel
+/// asked; `before` is the way to the camera of the frame before, whether its picture helps or not.
 kernel void smooth_ask(texture2d<float, access::read> flow [[texture(0)]],
                        device atomic_uint *marks [[buffer(0)]],
                        constant Carry &before [[buffer(2)]],
@@ -449,6 +460,9 @@ kernel void smooth_ask(texture2d<float, access::read> flow [[texture(0)]],
         there.y < size.y - edge) {
         uint count = f.hidden || f.doubt > EXPLAINED ? 1 : 65537;
         atomic_fetch_add_explicit(&marks[size.x * size.y], count, memory_order_relaxed);
+        if (!f.stands && far_of(f.own, size) > AGAINST) {
+            atomic_fetch_add_explicit(&marks[against_at(size)], 1, memory_order_relaxed);
+        }
     }
 }
 
@@ -464,7 +478,8 @@ kernel void smooth_land(texture2d<float, access::read> flow [[texture(0)]],
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 from = int2(int(cell.x), int(cell.y));
     uint count = atomic_load_explicit(&marks[size.x * size.y], memory_order_relaxed);
-    Flow f = taken_as(flow_in(flow.read(cell)), shots_of(count, size, rule.x));
+    uint against = atomic_load_explicit(&marks[against_at(size)], memory_order_relaxed);
+    Flow f = taken_as(flow_in(flow.read(cell)), shots_of(count, against, size, rule.x));
     float2 p = middle_of(from, size);
     Landing l = lands_at(c, p, f);
     if (!f.hidden && f.doubt > EXPLAINED && looks(older, before, size, p, f, rule.x) > 0.0) {
@@ -570,7 +585,7 @@ kernel void smooth_settle(texture2d<float, access::read> flow [[texture(0)]],
     int2 size = int2(int(flow.get_width()), int(flow.get_height()));
     int2 at = int2(int(cell.x), int(cell.y));
     float2 q = middle_of(at, size);
-    int shots = shots_of(loose[size.x * size.y], size, rule.x);
+    int shots = shots_of(loose[size.x * size.y], loose[against_at(size)], size, rule.x);
     bool camera = rule_has(rule.x, 2);
     Flow own = taken_as(flow_in(flow.read(cell)), shots);
     float bar = own.bar ? 4.0 : 0.0;
@@ -720,7 +735,7 @@ kernel void smooth_between(texture2d<float> now [[texture(0)]],
     float2 q = middle_of(int2(int(cell.x), int(cell.y)), int2(int(shown.get_width()), int(shown.get_height())));
     bool two = m.two > 0.5;
     int2 size = int2(int(m.cells.x), int(m.cells.y));
-    if (shots_of(marks[size.x * size.y], size, rule.x) == 2) {
+    if (shots_of(marks[size.x * size.y], marks[against_at(size)], size, rule.x) == 2) {
         float4 one = two && m.part < 0.5 ? colour_at(was, q) : colour_at(now, q);
         shown.write(float4(one.x, one.y, one.z, 1.0), cell);
         return;

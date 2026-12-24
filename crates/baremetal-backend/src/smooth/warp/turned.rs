@@ -223,7 +223,7 @@ impl<'a> Turned<'a> {
             flows: &flows,
             rules,
         };
-        let [_, inside, explained] = field.asked(&self.before(2));
+        let [_, inside, explained, _] = field.asked(&self.before(2));
         (
             field.shots(&self.before(2)),
             explained as f32 / inside as f32,
@@ -398,6 +398,50 @@ fn two_shots_stay_two_shots() {
             assert!(points(FINE).zip(&made).all(same), "{turn} rad, {part}");
         }
     }
+}
+
+/// The cameras say that the view turned by 230 pixels, and the title's own vectors that nothing
+/// moved: its camera was another one than the one read, or a film cut to it. A third of the picture
+/// is water, so that no more than two thirds are explained. The camera's word is not taken: each
+/// picture is shown as it is.
+#[test]
+fn the_camera_alone_carries_nothing_when_the_title_says_otherwise() {
+    let world = World {
+        water: -0.12,
+        ..ROOM_ONLY
+    };
+    let views = three(turn_of(230.0, LENS), |yaw| turning(yaw, LENS));
+    let stood = Turned::new(&world, three(0.0, |yaw| turning(yaw, LENS)));
+    let two = Turned { views, ..stood };
+    let [_, flows] = two.flows(Rules::ALL);
+    let field = Field {
+        size: SIZE,
+        flows: &flows,
+        rules: Rules::ALL,
+    };
+    let [_, inside, explained, against] = field.asked(&two.before(2));
+    let part = |n: u32| n as f32 / inside as f32;
+    assert!(
+        (TWO_SHOTS..ONE_SHOT).contains(&part(explained)),
+        "{explained} of {inside}"
+    );
+    assert!(part(against) > 0.8, "{against} of {inside}");
+    assert_eq!(two.shots(Rules::ALL).0, Shots::Two);
+    for (at, of) in [(0.3, 0), (0.7, 1)] {
+        let made = two.made(at, Rules::ALL);
+        let of = two.images()[of];
+        let same = |(q, got): ([f32; 2], &[f32; 3])| *got == of.at(q);
+        assert!(points(FINE).zip(&made).all(same), "{at}");
+    }
+    // Where the camera is right hardly anything speaks against it, whatever the water looks like.
+    let right = Turned::new(&world, views);
+    let [_, flows] = right.flows(Rules::ALL);
+    let field = Field {
+        flows: &flows,
+        ..field
+    };
+    let [_, inside, _, against] = field.asked(&right.before(2));
+    assert!(against * 20 < inside, "{against} of {inside}");
 }
 
 /// A ball crosses the picture while the camera turns over water. Whatever the title says of it, at

@@ -215,7 +215,7 @@ struct Made {
     /// Of the first picture, of the older held against it, and of the newer held against that.
     flows: [Vec<[f32; 4]>; 3],
     marks: Vec<u32>,
-    /// Of the tiles.
+    /// Of the tiles, and how many texels speak against the camera.
     loose: Vec<u32>,
     closed: Vec<u32>,
     ways: Vec<[f32; 4]>,
@@ -277,14 +277,15 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> (Made, Shots) {
     let shots = field.shots(older.before);
     let mut marks = field.land_all(&c.warp, shots);
     let closed = field.close_all(&marks);
-    let loose = field.loose(&c.warp, &older, shots);
+    let mut loose = field.loose(&c.warp, &older, shots);
     let ways: Vec<_> = cells(SIZE)
         .map(|at| field.settle(&c.warp, &older, [&closed, &loose], at, shots))
         .collect();
     // The word after the grid: of the texels asked, those that were not outside in the older
     // picture, and in its upper half those of them whose movement is explained.
-    let [_, inside, explained] = field.asked(older.before);
+    let [_, inside, explained, against] = field.asked(older.before);
     marks.push(inside + (explained << 16));
+    loose.push(against);
     let flat = |w: &baremetal_backend::smooth::warp::Way| {
         let [to, back] = w.to;
         [to[0], to[1], back[0], back[1]]
@@ -300,7 +301,9 @@ fn expected(c: &Case, two: bool, over: &[[f32; 4]]) -> (Made, Shots) {
     );
     let ways = Ways { size: SIZE, ways };
     let cut = shots == Shots::Two;
-    println!("  taken for: {shots:?} ({explained} of {inside} explained)");
+    println!(
+        "  taken for: {shots:?} ({explained} of {inside} explained, {against} against the camera)"
+    );
     let (over, was) = (
         Image {
             size: PICTURE,
@@ -410,7 +413,8 @@ fn ran(
     };
     let n = (SIZE[0] * SIZE[1]) as usize;
     let tiles = SIZE.map(|n| (n as usize).div_ceil(TILE as usize));
-    let tiles = tiles[0] * tiles[1];
+    // And the count of those that speak against the camera.
+    let tiles = tiles[0] * tiles[1] + 1;
     let made = Made {
         flows: [(); 3].map(|()| floats(&mut words, SIZE)),
         marks: whole(&mut words, n + 1),
@@ -614,7 +618,7 @@ fn with_water(mut case: Case) -> Case {
 fn the_shader_agrees_in_fast_turns() {
     let still = [0.0; 3];
     let round = [0.9, 0.3, 0.0];
-    let mut taken = vec![];
+    let (mut taken, mut wrong) = (vec![], vec![]);
     for sum in [15, 0, 1, 2, 3, 13] {
         for (name, moves, turn, ahead) in [
             ("fast_back", still, 0.3, -0.75),
@@ -651,11 +655,22 @@ fn the_shader_agrees_in_fast_turns() {
         if let Some((_, shots)) = compared(&format!("fast_cut_{sum}"), &case, false, true) {
             taken.push((sum, shots));
         }
+        // The cameras say that the view hardly moved, and the title's vectors that all of it did.
+        let mut case = with_water(shot(still, 0.02, -0.5, false));
+        for l in &mut case.layers {
+            l.frame.motion.fill([20.0, 4.0]);
+        }
+        case.rules = Rules::of(sum);
+        if let Some((_, shots)) = compared(&format!("fast_wrong_{sum}"), &case, false, true) {
+            assert_ne!(shots, Shots::Unlike, "carried by a camera that is wrong");
+            wrong.push((sum, shots));
+        }
     }
     if program().is_some() {
         for shots in [Shots::One, Shots::Unlike, Shots::Two] {
             assert!(taken.contains(&(15, shots)), "never {shots:?}: {taken:?}");
         }
+        assert!(wrong.contains(&(15, Shots::Two)), "{wrong:?}");
         // Without the rule for them unlike pictures are two shots.
         assert!(taken.iter().all(|t| t.0 & 2 != 0 || t.1 != Shots::Unlike));
     }

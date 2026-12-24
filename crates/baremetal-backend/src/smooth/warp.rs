@@ -88,6 +88,15 @@ const INSIDE: f32 = 0.4;
 /// less, and no other less than 0.36. From here to `ONE_SHOT` they are of one shot but unlike
 /// ([`Shots`]).
 pub const TWO_SHOTS: f32 = 0.35;
+/// The camera alone carries unlike pictures well only where nearly all of them stands in the world, as
+/// water and leaves do. Where a film shows a face near by, or cuts to another camera, the camera's way
+/// tears people and shows them twice. The title's vectors tell the two apart: what moves by itself by
+/// more than this, in 640ths of the picture's width a frame, speaks against the camera
+/// ([`Flow::against`]), and if more than `CONTRADICTS` of the texels asked that were not outside before
+/// do, no picture is carried by the camera alone. In recorded pictures the share was at most 0.28 where
+/// the camera did well and at least 0.4 where it did not; a sea's waves move by a few 640ths.
+const AGAINST: f32 = 24.0;
+pub const CONTRADICTS: f32 = 0.33;
 /// A movement of its own of less than the first, in 640ths of the picture's width a frame, is none,
 /// and from the second on it is one ([`Flow::moves`]): the title's vectors and its camera agree to
 /// about half of the first.
@@ -164,10 +173,14 @@ impl Flow {
 
     /// How much of a movement of its own it has, 0 to 1, in planes of `size` ([`OWN`]).
     pub fn moves(&self, size: [i32; 2]) -> f32 {
-        let high = size[1] as f32 / size[0] as f32;
-        let (x, y) = (self.own[0], self.own[1] * high);
-        let far = (x * x + y * y).sqrt() * 640.0;
+        let far = far(self.own, size);
         ((far - OWN[0]) / (OWN[1] - OWN[0])).clamp(0.0, 1.0)
+    }
+
+    /// Whether the title's movement of it, in planes of `size`, says that the camera's way is not its
+    /// own ([`AGAINST`]). What stands on the screen says nothing of the camera.
+    pub fn against(&self, size: [i32; 2]) -> bool {
+        !self.stands && far(self.own, size) > AGAINST
     }
 
     /// As it is taken while the title's two pictures are unlike ([`Shots::Unlike`]): it stands in the
@@ -182,6 +195,12 @@ impl Flow {
             ..self
         }
     }
+}
+
+/// How long the way `v` across a picture of planes of `size` is, in 640ths of its width.
+fn far(v: [f32; 2], size: [i32; 2]) -> f32 {
+    let (x, y) = (v[0], v[1] * (size[1] as f32 / size[0] as f32));
+    (x * x + y * y).sqrt() * 640.0
 }
 
 /// The numbers that take a picture from the camera it was drawn with to another moment's.
@@ -904,12 +923,13 @@ impl Field<'_> {
         way
     }
 
-    /// Of the texels asked: how many there are, how many of them were not outside before, and how
-    /// many of those a movement explains. `before`: as for [`flow`]. A texel that was in the
-    /// outermost cells before may have the flow of the one beside it ([`Planes::tested`]), which was
-    /// outside: it says as little.
-    pub fn asked(&self, before: &Warp) -> [u32; 3] {
-        let (mut asked, mut inside, mut explained) = (0, 0, 0);
+    /// Of the texels asked: how many there are, how many of them were not outside before, how many
+    /// of those a movement explains, and how many of them speak against the camera
+    /// ([`Flow::against`]). `before`: as for [`flow`]. A texel that was in the outermost cells before
+    /// may have the flow of the one beside it ([`Planes::tested`]), which was outside: it says as
+    /// little.
+    pub fn asked(&self, before: &Warp) -> [u32; 4] {
+        let (mut asked, mut inside, mut explained, mut against) = (0, 0, 0, 0);
         let edge = i32::from(self.rules.there);
         for y in (ASKED / 2..self.size[1]).step_by(ASKED as usize) {
             for x in (ASKED / 2..self.size[0]).step_by(ASKED as usize) {
@@ -920,17 +940,19 @@ impl Field<'_> {
                 if grown > 0.0 && (0..2).all(|i| (edge..self.size[i] - edge).contains(&was[i])) {
                     inside += 1;
                     explained += u32::from(flow.explained());
+                    against += u32::from(flow.against(self.size));
                 }
             }
         }
-        [asked, inside, explained]
+        [asked, inside, explained, against]
     }
 
     /// What the title's two pictures are to each other, whatever the camera says: two shots, or as
     /// good as that, if too much of what was not outside before is explained by no movement. What a
-    /// turn brings in says nothing. `before`: as for [`flow`].
+    /// turn brings in says nothing. Unlike pictures of which much moves by itself are two shots as
+    /// well ([`AGAINST`]). `before`: as for [`flow`].
     pub fn shots(&self, before: &Warp) -> Shots {
-        let [asked, inside, explained] = self.asked(before).map(|n| n as f32);
+        let [asked, inside, explained, against] = self.asked(before).map(|n| n as f32);
         let unlike = explained < ONE_SHOT * inside;
         let few = inside < INSIDE * asked;
         if !self.rules.camera {
@@ -940,7 +962,7 @@ impl Field<'_> {
                 Shots::One
             };
         }
-        if few || explained < TWO_SHOTS * inside {
+        if few || explained < TWO_SHOTS * inside || unlike && against > CONTRADICTS * inside {
             Shots::Two
         } else if unlike {
             Shots::Unlike

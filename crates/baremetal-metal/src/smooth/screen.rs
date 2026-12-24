@@ -17,8 +17,8 @@ type Drawing = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 /// What carrying a picture needs, for flow textures of one size.
 struct Grid {
     size: [usize; 2],
-    /// A word a cell, one after them that counts the texels a movement explains, and one for each tile
-    /// of `Field::loose`.
+    /// A word a cell, one after them that counts the texels a movement explains, one for each tile of
+    /// `Field::loose`, and one that counts those that speak against the camera.
     marks: Buffer,
     closed: Buffer,
     /// The ways from each cell to the newest picture and to the one before, and what is known of
@@ -32,7 +32,7 @@ const MADE: MTLPixelFormat = MTLPixelFormat::RGB10A2Unorm;
 impl Grid {
     fn words([width, height]: [usize; 2]) -> usize {
         let tiles = |cells: usize| cells.div_ceil(TILE as usize);
-        width * height + 1 + tiles(width) * tiles(height)
+        width * height + 1 + tiles(width) * tiles(height) + 1
     }
 
     fn new(dev: &ProtocolObject<dyn MTLDevice>, size: [usize; 2]) -> Result<Grid, String> {
