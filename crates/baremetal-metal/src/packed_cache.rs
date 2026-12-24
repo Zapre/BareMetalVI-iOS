@@ -93,6 +93,14 @@ impl std::fmt::Display for Counts {
     }
 }
 
+/// The app's line of its shader files. Loose files are deleted by what it says, and the PC's tool for that reads it, so
+/// its words stay as they are. `translations`: `None` where nothing counts them (no cache could be opened); that must
+/// not read like a start that needed no loose file.
+pub fn line(when: &str, libraries: &Counts, translations: Option<&Counts>) -> String {
+    let translations = translations.map_or_else(|| "not counted, there is no cache".to_owned(), Counts::to_string);
+    format!("shader files {when}: libraries {libraries}; translations {translations}")
+}
+
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("fixed-width field"))
 }
@@ -256,6 +264,25 @@ pub(crate) mod tests {
         result.extend(z);
         result.extend(b"raw");
         result
+    }
+
+    #[test]
+    fn the_line_keeps_its_words_and_does_not_give_noughts_for_what_nobody_counted() {
+        let (libraries, translations) = (Served::new(), Served::new());
+        for (served, packed) in [(&libraries, 193), (&translations, 4096)] {
+            (0..packed).for_each(|_| served.count(Source::Packed));
+        }
+        translations.count(Source::Own);
+        translations.count(Source::Loose);
+        translations.count_unusable();
+        let (libraries, translations) = (libraries.now(Some(62_059)), translations.now(Some(25_745)));
+        assert_eq!(
+            line("60 s after the start", &libraries, Some(&translations)),
+            "shader files 60 s after the start: libraries 193 packed (pack of 62059, 0 unusable), 0 made here, 0 loose, 0 not found; \
+             translations 4096 packed (pack of 25745, 1 unusable), 1 made here, 1 loose, 0 not found"
+        );
+        let uncounted = line("60 s after the start", &libraries, None);
+        assert!(uncounted.ends_with("0 not found; translations not counted, there is no cache"), "{uncounted}");
     }
 
     #[test]

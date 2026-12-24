@@ -574,10 +574,8 @@ pub fn report(entries: &[Entry], free: Option<u64>) -> Vec<String> {
         mb(sum("Caches/")),
         mb(sum("tmp/")),
         match free {
-            Some(free) => format!(
-                "; {:.1} GB free on the phone",
-                free as f64 / (1u64 << 30) as f64
-            ),
+            // Counted as the start counts it (`room`): with 7.13 GB this said 6.6, less than the start asks for.
+            Some(free) => format!("; {} really empty on the phone", crate::room::gb(free)),
             None => String::new(),
         }
     ));
@@ -1093,7 +1091,7 @@ mod tests {
             ),
             e("tmp/baremetal-report.zip", 642 << 20, 1),
         ];
-        let lines = report(&entries, Some(18 << 30));
+        let lines = report(&entries, Some(7_130_000_000));
         let has = |text: &str| assert!(lines.iter().any(|l| l == text), "{text}\n{lines:#?}");
         has("storage: packs (bootpack): 3000 MB in 1 files");
         has("storage: packs: additions made on the PC (.gpk.add): 1300 MB in 1 files");
@@ -1122,7 +1120,7 @@ mod tests {
             lines
                 .last()
                 .unwrap()
-                .ends_with("tmp 642 MB; 18.0 GB free on the phone"),
+                .ends_with("tmp 642 MB; 7.13 GB really empty on the phone"),
             "{lines:#?}"
         );
     }
