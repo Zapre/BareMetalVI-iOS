@@ -768,7 +768,9 @@ impl Lanes {
     /// every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant, cpu_ns: u64) {
         let waiting = self.waiting();
-        self.waits.finished(started.elapsed().as_nanos() as u64, cpu_ns);
+        if self.waits.on() {
+            self.waits.finished(started.elapsed().as_nanos() as u64, cpu_ns);
+        }
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);

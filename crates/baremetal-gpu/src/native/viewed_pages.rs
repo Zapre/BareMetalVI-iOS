@@ -215,7 +215,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// For the idle policy's line (`runs_idle::Holes`): the title address at which a lookup
     /// reached each of the first pages a sweep found marked while idle with no run, and whether a
     /// buffer view the heaps hold lay over it. A pool page may be mapped at several addresses: the
-    /// one the sweep found marked in that frame is taken, else the lowest.
+    /// one a sweep found marked in that frame or since (it may have read zeros again) is taken, else the lowest.
     fn name_pages_without_runs(&self, maps: &[Mapping]) {
         let mut idle = self.runs_idle.borrow_mut();
         if !idle.unnamed() {
@@ -224,7 +224,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let marks = self.use_marks.try_borrow().ok();
         let views = self.viewed.as_ref().and_then(|v| v.pages.try_borrow().ok());
         idle.name(&|pool, at, frame| {
-            let marked = |address: u64| marks.as_ref().is_some_and(|m| m.seen.marked_in(address) == Some(frame));
+            let marked = |address: u64| marks.as_ref().is_some_and(|m| m.seen.marked_in(address).is_some_and(|last| last >= frame));
             let address = address_of(maps, pool, at, &marked)?;
             Some((address, views.as_ref().map(|v| v.has(address))))
         });
@@ -473,8 +473,9 @@ mod tests {
             assert!(idle.unnamed());
             assert_eq!(idle.named(), [(1, 5, None), (1, 25, None), (1, 40, None)]);
         }
-        // The sweep saw the lookup of page 5 at the higher address.
+        // The sweep saw the lookup of page 5 at the higher address, and so did the next one, before the follow.
         h.use_marks.borrow_mut().seen.note(AT + 5 * PAGE + 8, None, false, frame);
+        h.use_marks.borrow_mut().seen.note(AT + 5 * PAGE + 8, None, false, frame + 1);
         submit(&h, &heap, None);
         let idle = h.runs_idle.borrow();
         assert!(!idle.unnamed());

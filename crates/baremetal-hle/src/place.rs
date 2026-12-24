@@ -33,6 +33,9 @@ const LINE_MS: u64 = 5_000;
 /// A drop of the camera that is said: this many metres within this long.
 const DROP_M: f32 = 2.0;
 const DROP_WITHIN_MS: u64 = 1_000;
+/// The look before this one counts for a drop up to this long, however long ago the second ended: the app may have
+/// stood still between the two (a halt of 6.7 s came with the hole in the sea of 24 December 2026).
+const LAST_LOOK_MS: u64 = 15_000;
 /// Under this the camera is under the sea, whose level is 0.
 const UNDER_Z: f32 = -1.0;
 /// Lines about drops and the sea in a minute at the most.
@@ -88,7 +91,8 @@ struct Look {
 /// What is known of the camera from the looks so far.
 #[derive(Debug)]
 struct Camera {
-    /// The looks of the last second, oldest first; none from before a drop that was said.
+    /// The looks of the last second, oldest first, and always the last one there was; none from before a drop that
+    /// was said.
     looks: VecDeque<Look>,
     /// When the last line of the place was said.
     lined_ms: Option<u64>,
@@ -109,7 +113,8 @@ impl Camera {
     fn look(&mut self, now_ms: u64, eye: Option<[f32; 3]>, frame: u64, lines: &mut Vec<String>) {
         if let Some(eye) = eye {
             let [x, y, z] = eye;
-            while self.looks.front().is_some_and(|l| now_ms.saturating_sub(l.at_ms) > DROP_WITHIN_MS) {
+            let within = |looks: &VecDeque<Look>| if looks.len() == 1 { LAST_LOOK_MS } else { DROP_WITHIN_MS };
+            while self.looks.front().is_some_and(|l| now_ms.saturating_sub(l.at_ms) > within(&self.looks)) {
                 self.looks.pop_front();
             }
             let top = self.looks.iter().copied().max_by(|a, b| a.eye[2].total_cmp(&b.eye[2]));
@@ -314,6 +319,24 @@ mod tests {
         let mut camera = Camera::new();
         let lines = looks(&mut camera, 250, &[Some([0.0, 0.0, 30.0]), Some([300.0, 400.0, 5.0])]);
         assert_eq!(lines[1], "place: the camera dropped 25.0 m in 250 ms to x=300.0 y=400.0 z=5.0, 500.0 m sideways, frames 101 to 102");
+    }
+
+    /// The app stood still while the camera fell (a halt, a long wait for a core): the look before the halt is the
+    /// one the drop is told by, though it is more than a second old. One from long ago is not, as after a load.
+    #[test]
+    fn a_drop_over_a_halt_is_said() {
+        let z = |z: f32| Some([10.0, 20.0, z]);
+        let mut camera = Camera::new();
+        looks(&mut camera, 250, &[z(1.5), z(1.6), z(1.4)]);
+        let lines = looks(&mut camera, 750 + 6_650, &[z(-4.9)]);
+        assert_eq!(lines[0], "place: the camera dropped 6.3 m in 6650 ms to x=10.0 y=20.0 z=-4.9, 0.0 m sideways, frames 103 to 129");
+        assert!(lines[1].starts_with("place: the camera is under z=-1"), "{lines:?}");
+        // A slope of under two metres between two looks far apart is none, nor is a place long after the last.
+        let mut camera = Camera::new();
+        looks(&mut camera, 250, &[z(30.0)]);
+        assert_eq!(looks(&mut camera, 2_250, &[z(28.5)]).len(), 0);
+        let lines = looks(&mut camera, 2_250 + LAST_LOOK_MS + 250, &[z(5.0)]);
+        assert!(lines.iter().all(|l| !l.contains("dropped")), "{lines:?}");
     }
 
     /// A long fall says twelve lines in a minute and no more, and the first line after says how many were left

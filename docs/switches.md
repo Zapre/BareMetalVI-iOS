@@ -1711,7 +1711,8 @@ Off: no thread is made, no clock is read, and no line changes.
 - `place: camera x=... y=... z=... frame=...` every 5 s: where the camera of the frame being drawn is (z up, metres;
   the sea is at 0), and the frame the title has begun.
 - `place: the camera dropped ... m in ... ms to x=... y=... z=..., ... m sideways, frames ... to ...` at once when
-  the camera is more than 2 m lower than at a look of the last second. A cut to another camera drops too: then it
+  the camera is more than 2 m lower than at a look of the last second, or than at the look before when the app stood
+  still since (up to 15 s). A cut to another camera drops too: then it
   went far sideways. `place: the camera is under z=-1 ...` and `... is over z=-1 again after ... s` when it crosses
   that level. At most 12 such lines a minute; the next one says how many were left out.
 - `title values: distance factors the title draws with: levels ... and for all ...; in its data (ours where held):
@@ -1745,7 +1746,8 @@ as the smoothing reads it: three reads a look, which count in `kernel_reads` of 
 When a piece of the world is missing: the drop's line gives picture and place. If the counts of what draws it fall at
 that picture while no page read zeros, the title stopped drawing it: the distance line says which factors were in
 force. If the counts stay while pages read zeros for more than two frames, or pages of the stream pool under a view
-did, the host showed zeros. If the counts stay and no page read zeros, look at the translated programs.
+did, the host showed zeros. If the counts stay and no page read zeros, the draw is made and what it reads is wrong: the
+heap entries of its tables, its constants, or the translated programs. A count is of commands, not of instances.
 
 ## Measured effect
 
