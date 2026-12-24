@@ -16,22 +16,25 @@ pub fn memory_trace_period() -> Option<std::time::Duration> {
     *PERIOD.get_or_init(|| memory_period_of(std::env::var("BAREMETAL_TRACE_MEMORY").ok().as_deref()))
 }
 
-/// Unset and `0` are off; a value that is not a number means 10 seconds.
+/// Only a number of seconds above 0 turns it on. (A value that is not a number meant 10 seconds, so `off`, an
+/// empty value, or `unset` where the iPhone app has not taken it out turned on what they were to turn off.)
 fn memory_period_of(value: Option<&str>) -> Option<std::time::Duration> {
-    let seconds = value?.trim().parse::<u64>().unwrap_or(10);
+    let seconds = value?.trim().parse::<u64>().ok()?;
     (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
 #[test]
-fn the_memory_report_is_off_when_unset_and_at_zero() {
+fn only_a_number_of_seconds_turns_the_memory_report_on() {
     let seconds = |v| memory_period_of(v).map(|p| p.as_secs());
     assert_eq!(seconds(None), None);
     assert_eq!(seconds(Some("0")), None, "0 used to mean every 10 seconds");
     assert_eq!(seconds(Some(" 0 ")), None);
     assert_eq!(seconds(Some("10")), Some(10));
     assert_eq!(seconds(Some("86400")), Some(86400));
-    assert_eq!(seconds(Some("x")), Some(10));
+    for off in ["", "off", "unset", "false", "x", "-1"] {
+        assert_eq!(seconds(Some(off)), None, "{off:?} used to mean every 10 seconds");
+    }
 }
 
 /// Calls to unimplemented imports that returned 0 (`--unimplemented zero`, `baremetal-hle`'s

@@ -8,7 +8,7 @@ Unset: off, on a phone too. (Until 25 December 2026 the phone's defaults filled 
 
 ## Values
 
-`<seconds>` between samples. `0` is off. A value that is not a number means 10.
+`<seconds>` between samples. `0` and anything that is not a number (`off`, `unset`, an empty value) are off.
 
 ## What it logs
 
