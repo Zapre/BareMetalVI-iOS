@@ -25,10 +25,6 @@ const DEPTH: (usize, usize) = (1, 4);
 const MOTION: (usize, usize) = (1, 10);
 const CONSTANTS: (usize, usize) = (1, 22);
 
-/// The right stick as the controller gives it, for the late turn of the pictures shown
-/// (`BAREMETAL_SMOOTH=<rate>:<behind>:turn`). Off, one load of a pointer that is not set.
-pub use baremetal_backend::smooth::turn::stick;
-
 static CAMERA: OnceLock<fn() -> Option<View>> = OnceLock::new();
 
 /// `read` gives the camera of the frame the title is drawing, on the thread that draws it.
