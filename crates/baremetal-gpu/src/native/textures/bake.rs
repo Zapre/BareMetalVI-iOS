@@ -56,6 +56,8 @@ mod ahead_tests;
 mod scan_tests;
 #[cfg(test)]
 mod kept_tests;
+#[cfg(test)]
+mod mixed_tests;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
 pub(in crate::native) const CBV_BYTES: usize = 4096;

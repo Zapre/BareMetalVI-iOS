@@ -14,12 +14,12 @@ use baremetal_shader::native::{NativeProgram, ResourceType, RootParam, RootType,
 use baremetal_shader::{Container, HwStage, emit, io, ir, resource, structure};
 
 /// The bytes of a material's record, where the numbers of its textures are in it, and how many there are.
-const RECORD: usize = 128;
-const WORDS: [usize; 3] = [112, 116, 120];
+pub(in crate::native::textures::bake) const RECORD: usize = 128;
+pub(in crate::native::textures::bake) const WORDS: [usize; 3] = [112, 116, 120];
 const MATERIALS: usize = 107;
 /// A material past the first sixteen, and where the table and its layer are in the title's memory.
 pub(in crate::native::textures::bake) const MATERIAL: usize = 40;
-const TABLE_AT: usize = 0x10000;
+pub(in crate::native::textures::bake) const TABLE_AT: usize = 0x10000;
 pub(in crate::native::textures::bake) const LAYER_AT: usize = 0x40000;
 /// The layer: larger than what is read again whether it is named or not.
 const SIDE: u32 = 256;
@@ -97,7 +97,7 @@ pub(in crate::native::textures::bake) fn layer_of(d: &mut Draw, entry: usize, at
 }
 
 /// The same with a texture of this width and height, before the submission that reads it.
-fn layer_sized(d: &mut Draw, entry: usize, at: usize, [width, height]: [u32; 2], mips: u32) -> usize {
+pub(in crate::native::textures::bake) fn layer_sized(d: &mut Draw, entry: usize, at: usize, [width, height]: [u32; 2], mips: u32) -> usize {
     let address = d.s.address(at) as u64;
     let swizzle = if mips > 1 { Swizzle::SW_64KB_S } else { Swizzle::LINEAR };
     let words = [3, 0, 0, 0, width, 0, height, 1 | mips << 16, 28, 1, 0, 0x100 | swizzle.0, 0, 0];
@@ -124,7 +124,7 @@ pub(in crate::native::textures::bake) fn page() -> (Draw, usize) {
 }
 
 /// The same in a heap of `entries` entries.
-fn page_in(entries: usize) -> (Draw, usize) {
+pub(in crate::native::textures::bake) fn page_in(entries: usize) -> (Draw, usize) {
     let mut d = Draw::in_heap(1, entries);
     let key = layer(&mut d, MASK, LAYER_AT);
     table_view(&mut d);

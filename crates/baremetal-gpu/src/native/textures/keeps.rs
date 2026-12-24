@@ -508,6 +508,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Keeps<B> {
+    /// How many things it remembers.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.looked.len() + self.asked.len() + self.writes.len() + self.marks.len() + self.before.len()
+    }
+
     fn say(&mut self) {
         if self.said.elapsed().as_secs() < 10 {
             return;

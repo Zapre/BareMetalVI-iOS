@@ -180,6 +180,12 @@ impl<B: PresentBackend + DescriptorBackend> Once<B> {
         self.sources.insert(key, stamp);
     }
 
+    /// How many things it remembers.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.sources.len() + self.copied.len() + self.keeps.remembered()
+    }
+
     /// Those of syncs long before `stamp` are done with.
     pub(super) fn forget_before(&mut self, stamp: u64) {
         self.sources.retain(|_, at| stamp < *at + NAMED);

@@ -536,6 +536,14 @@ impl Marks {
         self.often(key, serial) && !self.is_composed(key, serial) && self.read.get(&key).is_some_and(|&at| serial < at + self.large_every)
     }
 
+    /// How many things it remembers.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.suspects.len() + self.waiting.len() + self.looks.len() + self.later.iter().map(VecDeque::len).sum::<usize>()
+            + self.windows.len() + self.changed.len() + self.read.len() + self.composed.len() + self.zeros.len()
+            + self.refusals.len() + self.finer.len()
+    }
+
     /// Work named at sync `serial` composes pictures of texture `key`.
     pub(super) fn composed(&mut self, key: usize, serial: u64) {
         if self.composed.len() > 4096 {
