@@ -56,6 +56,21 @@ class Encoding(unittest.TestCase):
         # 40 kb/s in all, 20 a channel: above the 16 that count as low already (the head's sample count holds both channels)
         self.assertEqual(R.reencode(container([effect(opus(tone(6, 2, 440), 20), 2, 5)]), min_gain=0)[1]['skipped'], {})
 
+    def test_a_loop_closes_as_it_did(self):
+        # five seconds that go on into themselves: many tones of whole periods, loud, two different channels
+        n = 250 * 960; t = np.arange(-960, n + 960) / n; care, plain = [], []
+        for seed in (9, 11, 12):
+            rng = np.random.default_rng(seed); pcm = np.zeros((n + 1920, 2), np.float32)
+            for c in range(2):
+                for f in rng.integers(300, 12_000, 90): pcm[:, c] += 0.03 * np.sin(2 * np.pi * (f * t + rng.random()))
+            old = opus(pcm, 96); out, rep = R.reencode(container([effect(old, 2, 5)])); m = rep['metrics'][0]
+            care.append(abs(m['loop_new'] - m['loop_old'])); plain.append(abs(R.seam(R.transcode(old, 2, 24_000, 1275)[0], 2, (0, n)) - m['loop_old']))
+            new = [p for f in R.split_frames(Awc(out).payload(Awc(out).find(0, T_DATA))) for p in f]; size = [len(p) for p in new]
+            self.assertGreater(min(size[:2] + size[-3:-1]), 2 * np.median(size)); self.assertLess(sum(size), 1.3 * np.median(size) * len(size))
+            # and the first packet needs none before it: the second sounds the same after other sound
+            self.assertLess(np.abs(R.decode(new[100:140] + new[:3], 2)[-960:] - R.decode(new[:3], 2)[-960:]).max(), 0.01)
+        self.assertLess(max(care), 0.3); self.assertGreater(max(plain), 0.9)   # (plain: what it is without that care)
+
     def test_music_in_several_streams_keeps_its_blocks(self):
         chs = [1, 2, 1]; a = several([opus(tone(9, c, 200 + 60 * k, k), 64) for k, c in enumerate(chs)], chs, 0x20000, 130)
         out, rep = R.reencode(a, multi_kbps=24)

@@ -38,6 +38,7 @@ SFX_KBPS, MUSIC_KBPS_PER_CH, MIN_KBPS, MIN_GAIN = 12, 12, 16, 0.05  # per channe
 MULTI_KBPS = 24    # music in several streams, per channel
 MAX_BAND_DB = 3.0  # mean error of the 1/3-octave band levels
 MAX_LEVEL_DB = 1.0  # how much louder or quieter a channel may come out as a whole
+MAX_SEAM = 2.0     # the step where a loop begins again, against the 99th percentile around it (or 1.5 times the original's)
 PK = 960  # samples per packet (20 ms at 48 kHz)
 
 
@@ -254,11 +255,38 @@ class Compare:
                     segmin=None if segmin is None else round(segmin, 2), level_db=round(level, 2), band_db=bd, band_db_p95=bp)
 
 
-def transcode(packets, ch, bitrate, max_bytes, chunk=1500, voice=False):
+def seam_packets(loop, count):
+    """(packets around both ends of a loop, those of them the title comes to from the end) for loop = (first, end) in the
+    head's samples, which begin PK samples into the stream."""
+    if not loop:
+        return set(), set()
+    start, end = (loop[0] + PK) // PK, (loop[1] + PK - 1) // PK
+    at = set(range(start - 2, start + 3)) | set(range(end - 2, end + 2))
+    return {k for k in at if 0 <= k < count}, {k for k in (start - 1, start) if 0 <= k < count}
+
+
+def seam(packets, ch, loop):
+    """The step from the loop's last sample to its first, against the 99th percentile of the steps of half a second before
+    and after, by a decoder begun anew at the loop. (Half of the originals begin with a packet that builds on the one
+    before, and would click with a decoder that goes on: the title cannot be doing that.)"""
+    first, end = loop[0] + PK, loop[1] + PK
+    m, g, e = min(24000, end - first), first // PK, (end - 1) // PK
+    a, b = max(0, e - 76), max(0, g - 1)
+    tail = decode(packets[a:e + 1], ch)[:end - a * PK]
+    x = np.concatenate([tail[-m:], decode(packets[b:g + m // PK + 2], ch)[first - b * PK:][:m]]).astype(np.float64)
+    step = np.abs(np.diff(x, axis=0)).max(1)
+    return float(step[min(m, len(tail)) - 1] / max(np.percentile(step, 99), 1e-4))
+
+
+def transcode(packets, ch, bitrate, max_bytes, chunk=1500, voice=False, loop=None):
     """Re-encode a 20 ms packet stream at `bitrate`, time aligned: packet k of the result decodes to the same
     960 samples as packet k of the original (the encoder is fed the decode `lookahead` samples ahead).  No new
-    packet is longer than max_bytes.  Streams in chunks; returns (new packets, comparison metrics)."""
+    packet is longer than max_bytes.  Streams in chunks; returns (new packets, comparison metrics).
+    loop: (first, end) of a looping effect: the few packets around both ends keep the original's rate, or the coding
+    errors of the two ends meet in a click each time round."""
     M = len(packets)
+    fine, alone = seam_packets(loop, M)
+    whole = max(bitrate, int(sum(map(len, packets)) / M * 400), 64000 * ch)
     dec_o, dec_n, enc = Decoder(ch), Decoder(ch), Encoder(ch, bitrate, voice=voice)
     la = enc.lookahead
     cmp_ = Compare(M * PK)
@@ -275,7 +303,11 @@ def transcode(packets, ch, bitrate, max_bytes, chunk=1500, voice=False):
         if len(fed) < (k1 - k0) * PK:
             fed = np.concatenate([fed, np.zeros(((k1 - k0) * PK - len(fed), ch), np.float32)])
         fed = np.ascontiguousarray(fed)
-        new = [enc.encode(fed[i * PK:(i + 1) * PK].tobytes(), max_bytes) for i in range(k1 - k0)]
+        new = []
+        for i in range(k1 - k0):
+            if fine:
+                enc.aim(whole if k0 + i in fine else bitrate, k0 + i in alone)
+            new.append(enc.encode(fed[i * PK:(i + 1) * PK].tobytes(), max_bytes))
         newpk += new
         y = np.frombuffer(b''.join(dec_n.decode(p) for p in new), np.float32).reshape(-1, ch)
         cmp_.add(k0 * PK, ref[k0 * PK - ref_at:k1 * PK - ref_at], y)
@@ -284,13 +316,19 @@ def transcode(packets, ch, bitrate, max_bytes, chunk=1500, voice=False):
     return newpk, cmp_.result()
 
 
-def transcode_well(packets, ch, kbps, max_bytes, max_band_db, voice=False):
-    """transcode at `kbps` a channel, or at twice and three times that where the spectrum comes out too far off."""
+def transcode_well(packets, ch, kbps, max_bytes, max_band_db, voice=False, loop=None):
+    """transcode at `kbps` a channel, or at twice and three times that where the spectrum comes out too far off or a loop
+    clicks where the original does not."""
+    before = seam(packets, ch, loop) if loop else 0.0
     for f in (1, 2, 3):
-        new, m = transcode(packets, ch, f * kbps * 1000 * ch, max_bytes, voice=voice)
+        new, m = transcode(packets, ch, f * kbps * 1000 * ch, max_bytes, voice=voice, loop=loop)
+        if loop:
+            m.update(loop_old=round(before, 2), loop_new=round(seam(new, ch, loop), 2))
+            if m['loop_new'] > max(MAX_SEAM, 1.5 * before):
+                continue
         if (m['band_db'] is None or m['band_db'] <= max_band_db) and m['level_db'] <= MAX_LEVEL_DB:
             return new, dict(m, kbps=f * kbps)
-    raise ValueError('spectrum too far off')
+    raise ValueError('spectrum too far off, or its loop clicks')
 
 
 def block_starts(packets, bsize):
@@ -419,7 +457,8 @@ def reencode(buf, sfx_kbps=SFX_KBPS, music_kbps=MUSIC_KBPS_PER_CH, min_kbps=MIN_
             if d0 != data or s0 != a.payload(sk):
                 skip('layout rebuild mismatch'); continue
             try:
-                newpk, m = transcode_well(packets, ch, dlg_kbps if dialogue else sfx_kbps, max(map(len, packets)), max_band_db, voice=dialogue)
+                newpk, m = transcode_well(packets, ch, dlg_kbps if dialogue else sfx_kbps, max(map(len, packets)), max_band_db, voice=dialogue,
+                                          loop=h['loop'])
             except ValueError as e:
                 skip(str(e)); continue
             d1, s1 = build_sfx(newpk, ch)
@@ -588,6 +627,8 @@ def work(job):
                        corr_min=min((m['corr'] for m in ms if m.get('corr') is not None), default=None),
                        level_db_max=max((m['level_db'] for m in ms if m.get('level_db') is not None), default=None),
                        kbps_raised=sum(1 for m in ms if m.get('kbps') and m['kbps'] > min(q['kbps'] for q in ms if q.get('kbps'))),
+                       loops=sum('loop_new' in m for m in ms),
+                       loop_worst=max(((m['loop_new'], m['loop_old']) for m in ms if 'loop_new' in m), default=None),
                        band_db_max=max((m['band_db'] for m in ms if m.get('band_db') is not None), default=None),
                        band_db_p95_max=max((m['band_db_p95'] for m in ms if m.get('band_db_p95') is not None), default=None))
             if rep['kind'] == 'music':

@@ -93,8 +93,11 @@ class Awc:
         if t is None:
             return None
         p = self.payload(t)
-        return dict(samples=struct.unpack_from('<I', p, 0)[0], rate=struct.unpack_from('<H', p, 8)[0],
-                    codec=p[0x1c], channels=p[0x1d])
+        samples, again = struct.unpack_from('<Ii', p, 0)
+        ch = p[0x1d]
+        # (`again`: the sample a looping sound goes back to, -1: none; the loop's end is its last sample)
+        loop = (again // ch, samples // ch) if ch in (1, 2) and 0 <= again // ch < samples // ch - 2 * 960 else None
+        return dict(samples=samples, rate=struct.unpack_from('<H', p, 8)[0], codec=p[0x1c], channels=ch, loop=loop)
 
     def rebuild(self, new_payloads):
         """Serialise with some payloads replaced: new_payloads = {(stream, tag_index): bytes}.  Payloads keep
@@ -188,6 +191,7 @@ SET_SIGNAL, SET_BANDWIDTH, SET_LSB_DEPTH = 4024, 4008, 4036
 BANDWIDTH_FULLBAND = 1105
 OPUS_RESET_STATE = 4028
 SET_FORCE_MODE, MODE_CELT_ONLY = 11002, 1002  # opus_private.h; handled by every libopus encoder
+SET_PACKET_LOSS_PERC = 4014
 
 
 def lib():
@@ -255,6 +259,14 @@ class Encoder:
         ctl(self.h, GET_LOOKAHEAD, ctypes.byref(la))
         self.lookahead = la.value
         self.out = ctypes.create_string_buffer(1500)
+
+    def aim(self, bitrate, alone=False):
+        """The rate of the packets from here on; alone: they do not build on the levels of the packet before (the
+        encoder is told that every packet gets lost; the control that forbids it does nothing for these packets)."""
+        for req, val in ((SET_BITRATE, bitrate), (SET_PACKET_LOSS_PERC, 100 * alone)):
+            r = lib().opus_encoder_ctl(self.h, req, ctypes.c_int32(val))
+            if r:
+                raise RuntimeError(f'ctl {req} -> {r}')
 
     def encode(self, pcm960, max_bytes=1275):
         """pcm960: float32 bytes for 960 frames (interleaved); the packet is at most max_bytes long."""
