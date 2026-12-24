@@ -1,5 +1,5 @@
-// What src/smooth/shader.rs uses of Metal's standard library, for a C++ compiler: enough to run its
-// kernels one cell after another on the CPU (tests/smooth_shader.rs). C headers only, so that any
+// What src/smooth/shader.rs and late_shader.rs use of Metal's standard library, for a C++ compiler:
+// enough to run them one cell after another on the CPU (tests/smooth_shader.rs, tests/late_shader.rs). C headers only, so that any
 // compiler takes it with any standard library.
 #pragma once
 #include <math.h>
@@ -27,9 +27,15 @@ struct float2 {
 struct float4 {
     float x, y, z, w;
     float4() : x(0), y(0), z(0), w(0) {}
+    explicit float4(double v) : x(float(v)), y(float(v)), z(float(v)), w(float(v)) {}
     float4(float x, float y, float z, float w) : x(x), y(y), z(z), w(w) {}
     float operator[](int i) const { return i == 0 ? x : i == 1 ? y : i == 2 ? z : w; }
 };
+inline float4 operator+(float4 a, float4 b) { return float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+inline float4 operator-(float4 a, float4 b) { return float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+inline float4 operator*(float4 a, float s) { return float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+inline float4 operator/(float4 a, float s) { return float4(a.x / s, a.y / s, a.z / s, a.w / s); }
+inline float4 &operator+=(float4 &a, float4 b) { return a = a + b; }
 struct int2 {
     int x, y;
     int2() : x(0), y(0) {}

@@ -401,3 +401,67 @@ fn the_stick_is_kept_while_it_is_of_use() {
     turn.stick(100.0, [f32::NAN, 9.0]);
     assert_eq!(turn.sticks.back().expect("kept").1, [0.0, 1.0]);
 }
+
+/// With the stick out somebody looks behind, a film cuts, or the title draws without its own camera.
+/// Its frame is known a third of a second before its picture: the pictures until then are not turned
+/// towards it, and those of the new shot are turned as before.
+#[test]
+fn no_picture_is_turned_towards_another_shot() {
+    let learned = PHONE.play(Late::Turn { share: SHARE }, 6.0, looking);
+    let run = PHONE.play_on(learned, 2.0, |_| 0.0);
+    let there = |x: f32, by: f32| Some(camera([x, 0.0, 0.0], run.heading as f32 + by, 0.0));
+    for (name, other) in [
+        ("behind", there(0.0, std::f32::consts::PI)),
+        ("a film", there(20.0, 0.4)),
+        ("a menu", None),
+    ] {
+        let mut turn = run.turn.clone();
+        turn.stick(run.now, [0.3, 0.0]);
+        // The most the pictures of frame `number` are turned by, in the 0.2 s from `from` on.
+        let most = |turn: &mut Turn, from: f64, number: u64| {
+            let times = (0..6).map(|i| run.now + from + 0.2 * f64::from(i) / 6.0);
+            let turned = times.map(|t| {
+                let lead = turn.lead(t, number, 0.0);
+                lead.map_or(0.0, |l| l.by[0].abs())
+            });
+            turned.fold(0.0, f32::max).to_degrees()
+        };
+        let before = most(&mut turn, 0.0, run.next - 1);
+        turn.frame(run.now + 0.2, run.next, other);
+        let until = most(&mut turn, 0.2, run.next - 1);
+        let last = most(&mut turn, 0.4, run.next - 1);
+        assert!(before > 0.3, "{name}: {before}");
+        assert!(
+            until <= before && last < before * 0.5,
+            "{name}: {before}, {until}, {last}"
+        );
+        // The new shot, once its picture is there.
+        let after = most(&mut turn, 0.6, run.next);
+        assert_eq!(after > 0.3, other.is_some(), "{name}: {after}");
+    }
+}
+
+/// Watching says what the plain word would do: within the same limit.
+#[test]
+fn watching_counts_the_turn_the_word_would_make() {
+    let hard = |t: f64| if (t * 0.4).fract() < 0.5 { 1.0 } else { -1.0 };
+    let mut watch = PHONE.play(Late::Watch, 12.0, hard).turn;
+    let mut turns = PHONE.play(Late::Turn { share: SHARE }, 12.0, hard).turn;
+    let (watch, turns) = (watch.said(), turns.said());
+    assert_eq!(
+        (watch.most_deg, watch.mean_deg),
+        (turns.most_deg, turns.mean_deg)
+    );
+    assert!(watch.turned == 0 && turns.turned > 0);
+}
+
+/// The device does not take the shader: nothing is asked of the presenter any more.
+#[test]
+fn when_nobody_can_turn_a_picture_all_is_as_without_it() {
+    let mut turn = PHONE.play(Late::Turn { share: SHARE }, 6.0, looking).turn;
+    turn.stick(6.0, [0.5, 0.0]);
+    assert!(turn.busy());
+    turn.stop();
+    assert!(!turn.busy());
+    assert_eq!(turn.lead(6.1, 20, 0.0), None);
+}

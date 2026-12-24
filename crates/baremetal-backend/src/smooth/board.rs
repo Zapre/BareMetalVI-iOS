@@ -1,9 +1,10 @@
 //! Where the title's threads, the thread that submits its work and the presenter's own thread meet.
 //!
 //! None waits for another here. The lock is held for a few assignments and never while anything is
-//! drawn, waited for or asked of the system, and no other lock is taken under it: a title that
-//! stands still, or holds the host's lock over a long submission, does not hold the presenter, and
-//! the presenter never holds the title.
+//! drawn, waited for or asked of the system, and no other lock is taken under it but the late turn's
+//! (`turn.rs`), which is held as briefly and takes none: a title that stands still, or holds the
+//! host's lock over a long submission, does not hold the presenter, and the presenter never holds
+//! the title.
 
 use super::judge::{Fit, Trust};
 use super::pace::{Counts, Pacer, Shown, Timeline};

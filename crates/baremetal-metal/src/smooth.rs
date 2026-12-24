@@ -11,6 +11,7 @@
 
 mod check;
 mod late;
+mod late_shader;
 mod screen;
 mod shader;
 
@@ -615,7 +616,7 @@ fn make(m: &Metal, layer: &CAMetalLayer, settings: Settings) -> Result<(), Strin
     let step = step.and_then(|ms| ms.trim().parse::<f64>().ok());
     let step = step.filter(|ms| *ms > 0.0).map_or(STEP[1], |ms| ms / 1.0e3);
     turn::start(settings.late, step);
-    let turner = late::Turner::new(&m.dev, settings.late);
+    let turner = late::Turner::new(&m.dev, settings.late, layer.pixelFormat());
     screen::spawn(hub, m, layer, library, settings.per_second, turner)?;
     // Only now that there is somebody to show them do the title's pictures go there.
     let _ = HUB.set(hub);

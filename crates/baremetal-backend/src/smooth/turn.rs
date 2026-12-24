@@ -19,7 +19,7 @@
 //! interface. Times are seconds on one clock, given by the caller, so that tests and made-up runs
 //! can drive it.
 
-use super::view::View;
+use super::view::{View, dot};
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -88,8 +88,9 @@ const NONE: f64 = 1.0e-4;
 const EASE: f64 = 0.15;
 /// Without a frame for this many mean intervals the title stands still: nothing more is foreseen.
 const STALLED: f64 = 3.0;
-/// A camera that turns by more than this in a frame (radians) is another shot: no rule in that.
-const CUT: f32 = 0.5;
+/// A camera that turns (radians) or moves (metres) by more than this in a frame is another shot: a
+/// film's cut, the look behind. No rule is in that, and no picture is turned towards it.
+const CUT: [f32; 2] = [0.5, 8.0];
 
 /// A camera's heading and pitch (radians), with z up as the title has it: counter-clockwise from x,
 /// and up from level.
@@ -119,7 +120,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn about(axis: [f32; 3], angle: f32, v: [f32; 3]) -> [f32; 3] {
     let (sin, cos) = angle.sin_cos();
     let c = cross(axis, v);
-    let along = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let along = dot(axis, v);
     std::array::from_fn(|i| v[i] * cos + c[i] * sin + axis[i] * along * (1.0 - cos))
 }
 
@@ -360,6 +361,8 @@ struct Frame {
     number: u64,
     at: f64,
     view: Option<View>,
+    /// Whether it is of one shot with the frame before, both cameras known.
+    joined: bool,
 }
 
 /// What [`Turn::lead`] gives.
@@ -494,15 +497,20 @@ impl Turn {
     /// not known, or not one to turn: a menu, a film without the title's own camera).
     pub fn frame(&mut self, now: f64, number: u64, view: Option<View>) {
         let last = self.frames.back().copied();
+        let last = last.filter(|l| l.number + 1 == number && now > l.at);
+        let cameras = last.and_then(|l| l.view).zip(view);
+        let joined = cameras
+            .is_some_and(|(a, b)| dot(a.back, b.back) >= CUT[0].cos() && a.moved(&b) <= CUT[1]);
         self.frames.push_back(Frame {
             number,
             at: now,
             view,
+            joined,
         });
         while self.frames.len() > FRAMES {
             self.frames.pop_front();
         }
-        let Some(last) = last.filter(|l| l.number + 1 == number && now > l.at) else {
+        let Some(last) = last else {
             return;
         };
         let interval = now - last.at;
@@ -510,12 +518,9 @@ impl Turn {
             let mean = self.interval.get_or_insert(interval);
             *mean += (interval - *mean) * 0.25;
         }
-        let (Some(was), Some(is)) = (last.view, view) else {
+        let Some((was, is)) = cameras.filter(|_| joined && interval < 2.0) else {
             return;
         };
-        if was.turned(&is) > CUT || interval >= 2.0 {
-            return;
-        }
         let (a, b) = (angles(&was), angles(&is));
         let turn = [around(b[0] - a[0]), b[1] - a[1]].map(f64::from);
         let step = self.step_of(interval);
@@ -602,7 +607,11 @@ impl Turn {
             let before = READ_BEFORE[g];
             // What is in use: the stick anywhere from where the title read it for the moment shown.
             let (_, most) = self.over(at - before, now);
-            if most < IN_USE || now - newest.at > STALLED * interval {
+            // Between the picture and the newest frame another shot began, or the title draws
+            // without its own camera: where that one looks is no turn of this picture's.
+            let mut newer = self.frames.iter().filter(|f| f.number > number);
+            let one_shot = newer.all(|f| f.joined);
+            if most < IN_USE || !one_shot || now - newest.at > STALLED * interval {
                 return Some(([0.0; 2], [0.0; 2], camera));
             }
             // What the title's newer cameras already hold of the turn...
@@ -654,11 +663,10 @@ impl Turn {
     /// The turn shown, held within the share of the picture it may take, as rows.
     fn limited(&mut self, camera: Option<View>) -> Option<Lead> {
         let camera = camera?;
-        let Late::Turn { share } = self.late else {
-            // Watching: counted as if, shown as it is.
-            let by = self.lead.map(|l| l as f32);
-            self.note(by, None);
-            return None;
+        // Watching: counted as the plain word would turn it, shown as it is.
+        let (share, turns) = match self.late {
+            Late::Turn { share } => (share, true),
+            _ => (SHARE, false),
         };
         let wide = [
             2.0 * (camera.tan_y * camera.aspect).atan(),
@@ -669,7 +677,7 @@ impl Turn {
             let most = share * wide[axis];
             most * (self.lead[axis] as f32 / most).tanh()
         });
-        if by[0].abs().max(by[1].abs()) < 1.0e-5 {
+        if !turns || by[0].abs().max(by[1].abs()) < 1.0e-5 {
             self.note(by, None);
             return None;
         }
@@ -702,6 +710,11 @@ impl Turn {
 
     pub fn believed(&self) -> bool {
         self.rule.believed
+    }
+
+    /// Nobody can draw a picture turned: from now on all is as without the switch's third word.
+    pub fn stop(&mut self) {
+        self.late = Late::Off;
     }
 
     /// For the log, and begins the next count.
@@ -747,6 +760,11 @@ pub fn start(late: Late, world_step: f64) {
 /// Whether [`start`] began one.
 pub fn on() -> bool {
     LATE.get().is_some()
+}
+
+/// Ends it for good ([`Turn::stop`]).
+pub fn stop() {
+    with(|_, turn| turn.stop());
 }
 
 /// The right stick as the controller gives it now. Off, one load of a pointer that is not set.
