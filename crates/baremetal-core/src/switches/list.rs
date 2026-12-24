@@ -858,6 +858,8 @@ super::switches! {
         "1: no implicit full barrier between command lists of one submit; the title's own barriers still order (#681)";
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; picture bisection aid for #329 (#681)";
+    HAZARD_NEAR: Enum = "1", Metal, Experimental, Value,
+        "1: compute hazards keep where pool ranges lie until a buffer comes or goes; verify: asks the tree too; 0: tree only";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,

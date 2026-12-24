@@ -18,10 +18,17 @@ use access::*;
 fn legacy_accesses(
     d: &Dispatch<'_, Metal>,
     out: &mut Vec<Access>,
-    pools: Option<&alias_ranges::Backing>,
+    pools: Option<&alias_ranges::Pools>,
     cache: Option<&mut PairLookups<'_>>,
+    near: NearMode,
 ) -> bool {
     let Some(heap) = d.heaps.resource else { return true };
+    match (pools, near) {
+        (Some(pools), NearMode::On) => return visit_heap(d, heap, near_collector::<false>(out, pools)),
+        (Some(pools), NearMode::Verify) => return visit_heap(d, heap, near_collector::<true>(out, pools)),
+        _ => {}
+    }
+    let pools = pools.map(alias_ranges::Pools::map);
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
             heap.buf(),
@@ -39,6 +46,15 @@ fn legacy_accesses(
     } else {
         collect_ranges(ranges, heap, collector(out, pools));
     }
+    true
+}
+
+/// Every range the dispatch reaches through its heap.
+fn visit_heap(d: &Dispatch<'_, Metal>, heap: &super::Heap, visit: impl FnMut(u64, u64, bool, bool)) -> bool {
+    if heap.guest.has_active() {
+        return heap.guest.for_each_effective_range(heap.buf(), heap.count, d.heap_access.ranges, visit);
+    }
+    collect_ranges(d.heap_access.ranges, heap, visit);
     true
 }
 
@@ -153,8 +169,17 @@ pub(super) fn plan<'d, 'r>(
     let mut previous_unknown = false;
     // Keep this borrow across the read-only scan only. A new plan observes a
     // fresh map, including intervening pool releases and remaps.
-    let backing = if buffer_barriers { metal.compute_pool_ranges.backing() } else { None };
-    let mut lookups = backing.as_deref().filter(|_| dispatches.len() >= 3).map(PairLookups::new);
+    static NEAR: std::sync::OnceLock<NearMode> = std::sync::OnceLock::new();
+    let near = *NEAR.get_or_init(|| NearMode::of(&baremetal_core::switches::HAZARD_NEAR.value()));
+    let backing = match near {
+        _ if !buffer_barriers => None,
+        NearMode::Off => metal.compute_pool_ranges.backing(),
+        NearMode::On | NearMode::Verify => metal.compute_pool_ranges.settled(),
+    };
+    let mut lookups = backing
+        .as_deref()
+        .filter(|_| near == NearMode::Off && dispatches.len() >= 3)
+        .map(|p| PairLookups::new(p.map()));
     for d in dispatches {
         carry = carry.max(d.barrier_before);
         if d.indirect.is_none() && d.groups.contains(&0) {
@@ -165,7 +190,7 @@ pub(super) fn plan<'d, 'r>(
         let mut barrier = recorded.is_set() || previous_unknown;
         if buffer_barriers {
             next.clear();
-            let resolved = legacy_accesses(d, &mut next, backing.as_deref(), lookups.as_mut());
+            let resolved = legacy_accesses(d, &mut next, backing.as_deref(), lookups.as_mut(), near);
             unknown = !resolved;
             if unknown {
                 barrier = true;
