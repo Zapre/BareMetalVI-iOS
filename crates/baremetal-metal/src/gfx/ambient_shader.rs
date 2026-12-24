@@ -317,7 +317,7 @@ struct Floor {
     float strength; float radius; float near_z; float tan_y;
     float gain; float least; float held; float floor_part;
     float power; uint width; uint height; uint sky_width;
-    uint sky_height;
+    uint sky_height; float kept_part; float fresh_part;
 };
 // The light, from the sky's mean when it follows the sky (gain above 0).
 float3 from_around(texture2d<float, access::read> sky, constant Floor &s) {
@@ -360,18 +360,20 @@ float open_to_light(Depth depth, constant Floor &s, int2 p, float2 size) {
 
 kernel void constant_light(constant Floor &s [[buffer(0)]],
     texture2d<uint, access::read_write> light [[texture(0)]], Depth depth [[texture(1)]],
-    texture2d<float, access::read> sky [[texture(2)]], uint3 at [[thread_position_in_grid]]) {
+    texture2d<float, access::read> sky [[texture(2)]], texture2d<uint, access::read> raised [[texture(3)]],
+    texture2d<float, access::read> fresh [[texture(4)]], uint3 at [[thread_position_in_grid]]) {
     if (at.x >= s.width || at.y >= s.height) return;
+    const float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
     float3 around = from_around(sky, s);
-    // What the resolve left is not kept: without rays its inputs are never
-    // written and it holds whatever their memory did (bright magenta on
-    // translucent surfaces, blocks of colours indoors: the fork's run v6,
-    // 2026-11-25).
     if (s.held > 0.0f) {
-        // Reflections: no brighter than a part of the light around.
-        const float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
+        // Reflections: no brighter than a part of the light around, plus
+        // `kept_part` times what the title's own light has over it at the
+        // texel (beyond the packing's rounding): the sky outdoors, nothing
+        // in a room.
         float3 seen_there = unpack(light.read(at.xy).x);
-        float most = dot(around, LUMA) * s.held;
+        float level = dot(around, LUMA), most = level * s.held;
+        if (s.kept_part > 0.0f)
+            most += s.kept_part * max(dot(unpack(raised.read(at.xy).x), LUMA) - 1.01f * level, 0.0f);
         float has = dot(seen_there, LUMA);
         float3 floor_light = around * s.floor_part;
         if (has > most) light.write(uint4(pack(seen_there * (most / has))), at.xy);
@@ -381,16 +383,30 @@ kernel void constant_light(constant Floor &s [[buffer(0)]],
     float open = 1.0f;
     if (s.strength > 0.0f) open = open_to_light(depth, s, (int2)at.xy, float2(s.width, s.height));
     float3 found = around * open;
-    // Kept (held below 0, `BAREMETAL_AMBIENT_KEEP=1`): the resolve's own light where it is the
-    // brighter, so the stand-in is only a floor under the title's indirect light.
+    // Kept (held below 0, `BAREMETAL_AMBIENT_KEEP`): the resolve's own light where it is the
+    // brighter, so the stand-in is only a floor under the title's indirect light. Rays that hit
+    // nothing leave the sky's light in it outdoors and none in a room. Where the title's ray
+    // passes do not run, it holds whatever their memory did (bright magenta on translucent
+    // surfaces, blocks of colours indoors: the fork's run v6, 2026-11-25).
     if (s.held < 0.0f) {
-        const float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
         float3 was = unpack(light.read(at.xy).x);
+        float lw = dot(was, LUMA), level = dot(around, LUMA);
+        // The next frame's resolve mixes this image in again, times a number from a buffer (a
+        // guess, #54: the change of the exposure). In a room what comes back is then the
+        // stand-in, brighter by that number, and would grow from frame to frame while it is
+        // above 1 (a room that lights up as one comes in from the day). So light counts as the
+        // title's own from 1.5 times the stand-in on, and in full from 2.5 times.
+        float kept = min(lw, 2.5f * max(lw - 1.5f * level, 0.0f));
+        // Below that, as far as the light of this frame's rays (`fresh`, what the resolve has just
+        // mixed in) bears it out. Without this a surface whose history is the stand-in stays with
+        // it for good: the sky's light, a sixteenth of it a frame, never gets it past the 1.5
+        // (who comes out of a room, a spot a shadow has left).
+        if (s.fresh_part > 0.0f)
+            kept = max(kept, min(lw, s.fresh_part * dot(max(fresh.read(at.xy).rgb, float3(0.0f)), LUMA)));
         // held = -(1 + cap): the kept light is no brighter than cap times the stand-in.
         float cap = -s.held - 1.0f;
-        float lw = dot(was, LUMA);
-        if (cap > 0.0f && lw > 0.0f) was *= min(1.0f, cap * dot(around, LUMA) / lw);
-        if (all(isfinite(was)) && dot(was, LUMA) > dot(found, LUMA)) found = was;
+        if (cap > 0.0f) kept = min(kept, cap * level);
+        if (all(isfinite(was)) && kept > dot(found, LUMA)) found = was * (kept / lw);
     }
     light.write(uint4(pack(found)), at.xy);
 }

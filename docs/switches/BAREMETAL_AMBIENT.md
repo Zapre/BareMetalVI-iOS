@@ -11,7 +11,7 @@ Set `BAREMETAL_AMBIENT=0` to turn it off.
 
 ## Values
 
-`1` (the default) replaces the probe resolve output with warm ambient light. It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
+`1` (the default) puts warm ambient light under the probe resolve output, which is kept where it is brighter (outdoors: [BAREMETAL_AMBIENT_KEEP](BAREMETAL_AMBIENT_KEEP.md)). It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
 
 The host recognizes named shader containers. Supply the matching switches below for containers with stripped names. Check the log for `native ambient pass encoded` and the expected stages. The stand-in needs no shader-cache rebuild.
 

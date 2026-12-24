@@ -9,6 +9,14 @@ use std::sync::OnceLock;
 
 type Entry = (usize, usize);
 
+/// Where the resolve has the light of this frame's rays, in the table of its output: read in the
+/// stream profile's program, and taken to be the same in the console profile's, whose output and
+/// depth have the same places (#54). An image that is not a light's is not used.
+const FRESH_ENTRY: usize = 15;
+/// Light in the resolve's output counts as the title's own up to this many times that light. Above
+/// 1, because the history is brighter than a frame whose rays found little.
+const FRESH_PART: f32 = 4.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Table {
     Root(usize),
@@ -60,6 +68,8 @@ pub struct Request {
     pub(super) stage: AmbientStage,
     pub(super) output: Option<Entry>,
     pub(super) depth: Option<Entry>,
+    /// The light the resolve takes in before its history.
+    pub(super) fresh: Option<Entry>,
     pub(super) constants: AmbientConstants,
 }
 
@@ -69,6 +79,7 @@ struct Settings {
     sky: [f32; 3],
     hold: f32,
     reflect_floor: f32,
+    reflect_keep: f32,
     keep: bool,
     keep_cap: f32,
     estimate: bool,
@@ -174,8 +185,13 @@ impl Settings {
             sky,
             hold,
             reflect_floor: scalar("BAREMETAL_AMBIENT_REFLECT_FLOOR", 0.15).min(hold),
-            keep: get("BAREMETAL_AMBIENT_KEEP").as_deref() == Some("1"),
-            keep_cap: scalar("BAREMETAL_AMBIENT_KEEP_CAP", 0.0),
+            reflect_keep: scalar("BAREMETAL_AMBIENT_REFLECT_KEEP", 4.0),
+            keep: baremetal_core::switches::AMBIENT_KEEP.on_for(
+                get("BAREMETAL_AMBIENT_KEEP")
+                    .as_deref()
+                    .map(std::ffi::OsStr::new),
+            ),
+            keep_cap: scalar("BAREMETAL_AMBIENT_KEEP_CAP", 16.0),
             estimate: mode.trim() == "estimate",
             floor: scalar("BAREMETAL_AMBIENT_FLOOR", 0.1),
             air: scalar("BAREMETAL_AMBIENT_AIR", 1.5),
@@ -262,7 +278,7 @@ impl Settings {
                 AmbientStage::Raise if self.keep => -(1.0 + self.keep_cap),
                 _ => 0.0,
             };
-            let mut words = [0; 17];
+            let mut words = [0; 19];
             words[..13].copy_from_slice(
                 &[
                     self.level,
@@ -281,6 +297,13 @@ impl Settings {
                 ]
                 .map(f32::to_bits),
             );
+            if self.keep {
+                match stage {
+                    AmbientStage::Hold => words[17] = self.reflect_keep.to_bits(),
+                    AmbientStage::Raise => words[18] = FRESH_PART.to_bits(),
+                    _ => {}
+                }
+            }
             AmbientConstants::Constant(words)
         }
     }
@@ -385,6 +408,7 @@ pub(super) fn after(
                     // UAV range at dword 24 of root table 1, with eight dwords per descriptor.
                     output: Some((1, 3)),
                     depth: None,
+                    fresh: None,
                     constants: AmbientConstants::VolumeScale([scale.to_bits()]),
                 },
                 previous_len,
@@ -446,10 +470,12 @@ pub(super) fn request(role: Role, pso: Option<&ComputePso<Metal>>) -> Option<Req
         };
         output = Some((slot, binding.entry));
     }
+    let fresh = matches!(stage, AmbientStage::Raise) && settings.keep && !settings.estimate;
     Some(Request {
         stage,
         output,
         depth,
+        fresh: output.filter(|_| fresh).map(|(table, _)| (table, FRESH_ENTRY)),
         constants: settings.constants(stage),
     })
 }
@@ -484,6 +510,37 @@ mod tests {
             _ => None,
         };
         assert!(Settings::read(both).is_some());
+    }
+
+    /// Without the builder the title's rays hit nothing, and its own light is then the sky's
+    /// outdoors and none in a room: it is kept where it is brighter, and the reflections may
+    /// follow it. `BAREMETAL_AMBIENT_KEEP=0` is the stand-in alone, as before.
+    #[test]
+    fn the_titles_sky_light_is_kept_unless_switched_off() {
+        let words = |set: &'static [(&str, &str)], stage| {
+            let settings = Settings::read(|key| {
+                let found = set.iter().find(|(name, _)| *name == key);
+                found.map(|(_, value)| (*value).to_owned())
+            });
+            let AmbientConstants::Constant(words) = settings.unwrap().constants(stage) else {
+                panic!("the constant stand-in");
+            };
+            // The bound of the kept light or the reflections', what the reflections add to it, and
+            // how far the light of this frame's rays bears the kept light out.
+            [10, 17, 18].map(|at| f32::from_bits(words[at]))
+        };
+        use AmbientStage::{Hold, Raise};
+        assert_eq!(words(&[], Raise), [-17.0, 0.0, 4.0]);
+        assert_eq!(words(&[], Hold), [0.5, 4.0, 0.0]);
+        let off = &[("BAREMETAL_AMBIENT_KEEP", "0")];
+        assert_eq!(words(off, Raise), [0.0; 3]);
+        assert_eq!(words(off, Hold), [0.5, 0.0, 0.0]);
+        let set = &[
+            ("BAREMETAL_AMBIENT_KEEP_CAP", "8"),
+            ("BAREMETAL_AMBIENT_REFLECT_KEEP", "0"),
+        ];
+        assert_eq!(words(set, Raise), [-9.0, 0.0, 4.0]);
+        assert_eq!(words(set, Hold), [0.5, 0.0, 0.0]);
     }
 
     /// The stand-in steps aside whenever the builder runs: both read `BAREMETAL_BVH_BUILDER` under
@@ -554,7 +611,6 @@ mod tests {
         .unwrap();
         assert_eq!(settings.level, 0.6);
         assert_eq!(settings.reflect_floor, settings.hold);
-        assert!(!settings.keep);
         assert!(!settings.estimate);
     }
 

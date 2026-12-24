@@ -271,9 +271,9 @@ super::switches! {
         "Ambient passes ride the lock-free list-local recording; 0 records them under the title lock (#824)";
     AMBIENT_FLOOR: Float = "0.1", Gpu, Stable, Value,
         "Estimate mode: least light, as a fraction of ambient light, when few bright surfaces are visible (#54)", requires AMBIENT;
-    AMBIENT_KEEP: Bool = "off", Gpu, Stable, OnlyOne,
-        "1 keeps the existing indirect light and puts the stand-in under it as a floor (constant mode) (#54)", requires AMBIENT;
-    AMBIENT_KEEP_CAP: Float = "0", Gpu, Stable, Value,
+    AMBIENT_KEEP: Bool = "on", Gpu, Stable, UnlessZero,
+        "Keeps the title's own indirect light (the sky outdoors) where it is brighter; 0: the stand-in replaces it (#54)", requires AMBIENT;
+    AMBIENT_KEEP_CAP: Float = "16", Gpu, Stable, Value,
         "Keep mode: luminance cap on the kept indirect light, as a multiple of ambient light; 0 leaves it uncapped (#54)", requires AMBIENT_KEEP;
     AMBIENT_LEVEL: Float = "0.6", Gpu, Stable, Value,
         "Intensity of the stand-in light when the sky is not followed; scales the floor in estimate mode (#54)", requires AMBIENT;
@@ -285,6 +285,8 @@ super::switches! {
         "Bound on the reflection history, as a multiple of ambient light; 0 turns both reflection bounds off (#54)", requires AMBIENT;
     AMBIENT_REFLECT_FLOOR: Float = "0.15", Gpu, Stable, Value,
         "Least reflection, as a multiple of ambient light, capped at BAREMETAL_AMBIENT_REFLECT (#54)", requires AMBIENT;
+    AMBIENT_REFLECT_KEEP: Float = "4", Gpu, Stable, Value,
+        "Keep mode: reflections may add this many times the kept light's excess over the stand-in; 0: none (#54)", requires AMBIENT_KEEP;
     AMBIENT_REFLECT_PASS: String = "per pipeline profile", Gpu, Stable, Value,
         "<hash>:<sgpr>.<entry> of the pass that last writes the reflection history; unset in estimate mode (#54)", requires AMBIENT;
     AMBIENT_SHADE: List = "1,0.6,0.1,0.45", Gpu, Stable, Value,
