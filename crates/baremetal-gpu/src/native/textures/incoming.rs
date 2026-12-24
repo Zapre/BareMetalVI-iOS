@@ -417,8 +417,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for key in over {
             self.drop_wish(key);
         }
+        let anothers: Vec<usize> = self.incoming.wishes.iter().filter(|(k, w)| w.made.is_none() && self.is_anothers(**k)).map(|(&k, _)| k).collect();
+        for key in anothers {
+            self.drop_anothers(key);
+        }
         keys.extend(self.wishes_to_read());
         keys
+    }
+
+    /// The wish for such a texture comes to nothing; new contents are asked for again once work names it.
+    fn drop_anothers(&mut self, key: usize) {
+        let changed = self.incoming.wishes.get(&key).is_some_and(|w| w.why == Why::Changed);
+        self.drop_wish(key);
+        if changed {
+            watch(|w| w.dirty.insert(key));
+        }
     }
 
     /// What the wish for texture `key` asks of its read, and the levels it leaves off.
@@ -582,6 +595,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let found = r.own?;
         let w = self.incoming.wishes.get(&r.key).filter(|w| w.serial == r.serial)?;
         let (why, wanted) = (w.why, w.dropped);
+        if self.is_anothers(r.key) {
+            // Since it was read, or while.
+            self.drop_anothers(r.key);
+            return None;
+        }
         let Some(t) = self.textures.get(&r.key).filter(|t| t.serial == r.serial && !t.kept_from_memory()) else {
             self.drop_wish(r.key);
             return None;

@@ -121,12 +121,23 @@ impl World {
         self.t.textures[&self.keys[entry]].dropped
     }
 
+    /// The title maps its memory from `from` to `to`.
+    fn map(&self, from: usize, to: usize) {
+        self.t.host.memory().mapped(self.pool.base + from, to - from, &self.pool, from);
+    }
+
+    /// The title unmaps it: a read gives zeros from now on.
+    fn unmap(&mut self, from: usize, to: usize) {
+        self.t.host.memory().unmapped(self.pool.base + from, to - from);
+        self.memory[from..to].fill(0);
+    }
+
     /// What the host counts is what the held copies are.
     fn check(&self) {
         let kept = &self.t.kept;
-        let bytes = |last: bool| -> u64 {
-            kept.copies.iter().filter(|(_, c)| c.last == last).map(|(k, _)| self.t.textures[k].host_bytes.max(SMALL)).sum()
-        };
+        // One that waits to be shown small counts as that already (`swap.rs`).
+        let own = |(k, c): (&usize, &KeptCopy)| if c.cut && self.t.incoming.is_coming(*k) { c.bytes } else { self.t.textures[k].host_bytes.max(SMALL) };
+        let bytes = |last: bool| -> u64 { kept.copies.iter().filter(|(_, c)| c.last == last).map(own).sum() };
         assert_eq!((kept.bytes(), kept.last_bytes), (bytes(false) + bytes(true), bytes(true)));
         let tables = kept.copies.iter().filter(|(_, c)| c.table).map(|(k, _)| self.t.textures[k].host_bytes.max(SMALL)).sum::<u64>();
         assert_eq!(kept.table_bytes, tables);
@@ -473,4 +484,180 @@ fn a_walk_never_shows_an_empty_entry() {
     }
     eprintln!("empty entries seen: {empties:?}");
     assert!(empties[0] > 1000 && empties[1] == 0, "{empties:?}");
+}
+
+/// Two placements of 512 texels a side, the second over all of the first but its last bytes, with a
+/// hold: the first lacks its finest level (`coarse`), whose pages come with the second, or the budget
+/// has just asked for a smaller copy of it (`shrunk`).
+fn covered_whole(swap: bool, coarse: bool, shrunk: bool) -> World {
+    const AT: usize = BLOCK / 2;
+    let mut w = World::of(2, 3 * BLOCK, Kept { hold: 64 << 20, ..Kept::default() });
+    w.t.incoming.swap.on = swap;
+    w.t.host.backend.ahead.set(true);
+    let from = AT + incoming::kept_end(&layout(512, 10), 1);
+    if coarse {
+        w.unmap(from, 3 * BLOCK);
+    }
+    let key = w.place_at(0, AT, 512, 10, 0x22);
+    submit(&mut w.t, &[key]);
+    assert_eq!((w.dropped(0), w.seen(0)), (usize::from(coarse), 0x22));
+    // No submission may name it any more, but work read it a few pictures ago.
+    (0..20).for_each(|_| submit(&mut w.t, &[]));
+    w.map(from, 3 * BLOCK);
+    if shrunk {
+        assert!(w.t.shrink(key) > 0);
+    }
+    w.place_at(1, AT - 0x8000, 512, 10, 0x77);
+    w
+}
+
+/// The title gives the memory of a texture without its finest level to another one and maps the rest
+/// of the block for it. That is no finer level of the first: its entry goes on showing its picture.
+#[test]
+fn a_covered_texture_gets_no_finer_level_out_of_anothers_memory() {
+    for swap in [false, true] {
+        let mut w = covered_whole(swap, true, false);
+        for i in 0..100 {
+            submit(&mut w.t, &[]);
+            assert_eq!((w.seen(0), w.seen(1)), (0x22, 0x77), "swap {swap}, submission {i}");
+        }
+        w.check();
+    }
+}
+
+/// The budget shrinks a texture just before another one is placed over it, or just after: what the
+/// smaller copy would be read from is the other's.
+#[test]
+fn a_covered_texture_is_not_shrunk_out_of_anothers_memory() {
+    for (swap, before) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = covered_whole(swap, false, before);
+        assert!(before || w.t.shrink(w.keys[0]) == 0);
+        for i in 0..100 {
+            submit(&mut w.t, &[]);
+            assert_eq!((w.seen(0), w.seen(1)), (0x22, 0x77), "swap {swap}, before {before}, submission {i}");
+        }
+        w.check();
+    }
+}
+
+/// Everything at once, as the phone has it: textures that lack their finest level and get it, are
+/// shrunk and made whole again, covered, held, made small, placed again and named, with tables among
+/// them, wired memory past its ceiling now and then, and work in flight all the time that entries wait
+/// for. No entry is ever empty or shows another texture's bytes, what work names is what its memory
+/// holds a few submissions later at the most, and in the end nothing waits and the counts are right.
+#[test]
+fn a_walk_with_every_part_on_shows_nothing_empty_foreign_or_old() {
+    const BLOCKS: usize = 10;
+    const ROOM: usize = 2 * BLOCK;
+    // By entry modulo 3: where in its block, and its side. Each covers a part of the others.
+    const PLACES: [(usize, u32); 3] = [(BLOCK / 2, 512), (BLOCK / 4, 512), (BLOCK / 2 + OVER, 64)];
+    let (mut late_most, mut small, mut whole, mut waited) = (0, 0, 0, 0);
+    for seed in 1..=10u64 {
+        let swap = seed % 4 != 0;
+        let mut w = World::of(3 * BLOCKS, BLOCKS * ROOM, Kept { hold: 5 * LARGE, ..Kept::default() });
+        w.t.incoming.swap.on = swap;
+        let ahead = seed % 5 != 0;
+        w.t.host.backend.ahead.set(ahead);
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) as usize % n
+        };
+        let at = |e: usize| e / 3 * ROOM + PLACES[e % 3].0;
+        let bytes = |e: usize| layout(PLACES[e % 3].1, PLACES[e % 3].1.ilog2() + 1);
+        let finest = |e: usize| at(e) + incoming::kept_end(&bytes(e), 1);
+        let end = |e: usize| at(e) + bytes(e).size as usize;
+        // The last values the title gave each texture, whether its memory is its own, whether its finest
+        // level is mapped, and for how many submissions that named it it was not what its memory holds.
+        let mut values = vec![Vec::<u8>::new(); 3 * BLOCKS];
+        let (mut own, mut full, mut late) = (vec![false; 3 * BLOCKS], vec![true; 3 * BLOCKS], vec![0; 3 * BLOCKS]);
+        let mut strange = vec![false; 3 * BLOCKS];
+        let mut value = 0u8;
+        for step in 0..1000u64 {
+            let e = random(3 * BLOCKS);
+            match random(12) {
+                0..4 => {
+                    value = value % 250 + 1;
+                    let coarse = e % 3 != 2 && random(3) == 0;
+                    w.map(at(e), end(e));
+                    w.place_at(e, at(e), PLACES[e % 3].1, PLACES[e % 3].1.ilog2() + 1, value);
+                    if coarse {
+                        w.unmap(finest(e), end(e));
+                    }
+                    values[e].push(value);
+                    for other in e / 3 * 3..e / 3 * 3 + 3 {
+                        own[other] &= at(other) >= end(e) || at(e) >= end(other);
+                    }
+                    (own[e], full[e], late[e]) = (true, !coarse, 0);
+                }
+                4 if own[e] && !full[e] => {
+                    w.map(finest(e), end(e));
+                    let v = *values[e].last().unwrap();
+                    w.memory[finest(e)..end(e)].fill(v);
+                    marks::note(w.pool.base + finest(e), end(e) - finest(e));
+                    full[e] = true;
+                }
+                5 if !values[e].is_empty() && w.t.textures.contains_key(&w.keys[e]) && !w.t.named_now(w.keys[e]) => {
+                    whole += usize::from(w.t.shrink(w.keys[e]) > 0);
+                }
+                6 if !values[e].is_empty() && !w.t.kept.contains(w.keys[e]) => w.t.restore_shrunk(w.keys[e]),
+                7 if random(8) == 0 => wire(&mut w.t, if random(2) == 0 { 7202 } else { 5000 }),
+                _ => {}
+            }
+            let done = w.t.host.backend.work.get().map_or(0, |m| m.1);
+            w.t.host.backend.work.set(Some((step + 10, done.max(step + 9 - random(6) as u64))));
+            // Work names what the title has in memory.
+            let names: Vec<usize> = (0..random(4)).map(|_| random(3 * BLOCKS)).filter(|&e| own[e]).collect();
+            let keys: Vec<usize> = names.iter().map(|&e| w.keys[e]).collect();
+            for &key in &keys {
+                w.t.restore_shrunk(key);
+            }
+            submit(&mut w.t, &keys);
+            w.check();
+            waited += w.t.incoming.swap.held().0;
+            small += w.t.kept.take_made_small();
+            for e in (0..3 * BLOCKS).filter(|&e| !values[e].is_empty()) {
+                let (seen, had) = (w.seen(e), &values[e]);
+                // Placed in turns with the one over it, both are in use: it shows what is in the memory.
+                strange[e] |= !own[e] && !w.t.is_covered(w.keys[e]);
+                let its_own = had[had.len().saturating_sub(4)..].contains(&seen);
+                let empty = !w.heap.heap.borrow().contains_key(&e);
+                assert!(its_own || strange[e] && !empty, "seed {seed}, step {step}, entry {e}: {seen}, given {had:?}, empty {empty}, strange {}", strange[e]);
+                strange[e] &= !(own[e] && its_own);
+                if names.contains(&e) {
+                    late[e] = if seen == *had.last().unwrap() { 0 } else { late[e] + 1 };
+                    late_most = late_most.max(late[e]);
+                }
+            }
+        }
+        // The GPU comes to rest.
+        w.t.host.backend.work.set(Some((9999, 9999)));
+        for e in (0..3 * BLOCKS).filter(|&e| own[e]).collect::<Vec<_>>() {
+            for _ in 0..20 {
+                w.t.restore_shrunk(w.keys[e]);
+                submit(&mut w.t, &[w.keys[e]]);
+            }
+            assert_eq!((w.seen(e), w.dropped(e)), (*values[e].last().unwrap(), usize::from(!full[e])), "seed {seed}, entry {e} at the end");
+        }
+        (0..50).for_each(|_| submit(&mut w.t, &[]));
+        assert_eq!(w.t.incoming.swap.held(), (0, 0));
+        w.check();
+        assert_eq!(w.t.kept.take_tables_cleared(), 0);
+        if swap && ahead {
+            // Only the first view of a memory shows a texture the GPU did not have in its set yet.
+            let mut resident = std::collections::HashSet::new();
+            let steps = w.t.host.backend.steps.borrow();
+            let early = steps.iter().filter(|step| match **step {
+                Step::Resident(t) => {
+                    resident.insert(t);
+                    false
+                }
+                Step::Entry(t) => !resident.contains(&t),
+                _ => false,
+            });
+            assert!(early.count() <= 3 * BLOCKS + BLOCKS, "seed {seed}");
+        }
+    }
+    assert!(late_most <= 3, "work saw what was there before for {late_most} submissions");
+    assert!(small > 20 && whole > 100 && waited > 500, "{small} made small, {whole} shrunk, {waited} waits");
 }

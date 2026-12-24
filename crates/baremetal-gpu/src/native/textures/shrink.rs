@@ -270,9 +270,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Texture `key` made again without its top `levels` levels. The bytes it frees (0: not made).
-    /// Not a kept covered copy: its memory holds another texture's bytes by now (`kept.rs`).
+    /// Not a kept covered copy, nor one that is to be held: its memory holds another texture's bytes
+    /// by now (`kept.rs`).
     fn shrink_by(&mut self, key: usize, levels: usize) -> u64 {
-        if self.kept.contains(key) {
+        if self.kept.contains(key) || self.is_anothers(key) {
             return 0;
         }
         if self.fills_first(key) {

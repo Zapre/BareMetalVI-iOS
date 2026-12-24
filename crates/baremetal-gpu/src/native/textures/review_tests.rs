@@ -635,11 +635,15 @@ fn a_read_that_arrives_ends_the_wait_for_good() {
 }
 
 /// Random lives of a texture whose pages come and go, on a host that now and then has no room: with the wait it shows
-/// what its memory holds no later than without, but for a few submissions.
+/// what its memory holds no later than without, but for a few submissions, and a submission that names it with room
+/// there sees it wrong no longer than a large one that changes all the time is left alone.
+///
+/// The scanner thread finds what it finds by the clock, in one life and not in the other: it is kept away from the
+/// texture, or the lives differ by its luck (half of the runs did with `BAREMETAL_TEXTURE_FILL_FIRST=1`).
 #[test]
 fn the_wait_shows_nothing_later_in_random_lives() {
-    // For each step whether the picture is what the mapped memory holds.
-    let life = |seed: u64, wait: u64| -> Vec<bool> {
+    // For each step whether the picture is what the mapped memory holds, and the longest it was not.
+    let life = |seed: u64, wait: u64| -> (Vec<bool>, u64) {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut random = move |n: u64| {
             state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
@@ -651,8 +655,9 @@ fn the_wait_shows_nothing_later_in_random_lives() {
         rest(&mut s);
         let (at, size) = (s.memory.as_ptr() as usize, s.info.size);
         let coarse = incoming::kept_end(&s.info.layout, s.floor() + 1);
-        let (mut value, mut whole) = (0x33u8, true);
+        let (mut value, mut whole, mut refused) = (0x33u8, true, false);
         let mut right = Vec::new();
+        let (mut wrong, mut longest) = (0, 0);
         for _ in 0..400 {
             match random(24) {
                 0 | 1 => {
@@ -660,6 +665,7 @@ fn the_wait_shows_nothing_later_in_random_lives() {
                     let held = if whole { size } else { coarse };
                     s.memory[..held].fill(value);
                     note(at, held);
+                    wrong = 0;
                 }
                 2 if whole => {
                     s.unmap(coarse, size);
@@ -671,19 +677,29 @@ fn the_wait_shows_nothing_later_in_random_lives() {
                     note(at + coarse, size - coarse);
                     whole = true;
                 }
-                4 => s.t.host.backend.refuse_textures.set(true),
-                5 | 6 => s.t.host.backend.refuse_textures.set(false),
+                4 => refused = true,
+                5 | 6 => refused = false,
                 _ => {}
             }
-            submit(&mut s.t, if random(4) == 0 { &[] } else { &[KEY] });
-            right.push(s.texel(s.dropped()) == value);
+            s.t.host.backend.refuse_textures.set(refused);
+            let named = random(4) != 0;
+            submit(&mut s.t, if named { &[KEY] } else { &[] });
+            watch(|w| {
+                w.entries.remove(&KEY);
+                w.seen.remove(&KEY);
+            });
+            let is_right = s.texel(s.dropped()) == value;
+            right.push(is_right);
+            wrong = if is_right || refused { 0 } else { wrong + u64::from(named) };
+            longest = longest.max(wrong);
         }
-        right
+        (right, longest)
     };
     for seed in 1..=30 {
-        let (before, now) = (life(seed, 0), life(seed, REFUSED_LONGEST));
+        let ((before, _), (now, wrong)) = (life(seed, 0), life(seed, REFUSED_LONGEST));
         let late: Vec<bool> = before.iter().zip(&now).map(|(b, n)| *b && !*n).collect();
         let longest = late.split(|l| !l).map(<[bool]>::len).max().unwrap();
         assert!(longest <= 2, "seed {seed}: {longest} steps later than without the wait");
+        assert!(wrong < LARGE_EVERY, "seed {seed}: named, with room and wrong for {wrong} submissions");
     }
 }

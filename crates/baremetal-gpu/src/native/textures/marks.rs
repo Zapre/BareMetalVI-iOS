@@ -650,9 +650,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    /// Whether the submission being made may name texture `key`.
+    /// Whether the submission being made may name texture `key`. For a covered one that is held or to
+    /// be held, a stamp from before it was covered does not count (`kept.rs`): its memory is another
+    /// texture's since.
     pub(super) fn named_now(&self, key: usize) -> bool {
-        self.is_named(key) || self.heap_read.get(&key).is_some_and(|&s| s + STAMPED_WITHIN >= self.sync_serial)
+        let stamped = |&s: &u64| s + STAMPED_WITHIN >= self.sync_serial && !(self.kept.covered_after(key, s) && self.is_covered(key));
+        self.is_named(key) || self.heap_read.get(&key).is_some_and(stamped)
     }
 
     /// Takes what was written and mapped since the last sync, and suspects the copies it concerns.

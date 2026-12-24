@@ -129,6 +129,8 @@ pub(in crate::native) struct Kept {
     table_bytes: u64,
     /// Tables whose entries were cleared for room since the log took them.
     tables_cleared: u64,
+    /// The sync before a covered texture was last placed over, with a bound to hold.
+    since: FastMap<usize, u64>,
     /// How often one was kept.
     number: u64,
     bytes: u64,
@@ -180,6 +182,12 @@ impl Kept {
     /// Kept copies given up since the last call, for the log.
     pub(super) fn take_let_go(&mut self) -> u64 {
         std::mem::take(&mut self.let_go)
+    }
+
+    /// Whether sync `named` was not after the last placement over texture `key`: the work of that time
+    /// read its picture, and says nothing of who reads its memory now.
+    pub(super) fn covered_after(&self, key: usize, named: u64) -> bool {
+        self.since.get(&key).is_some_and(|&at| named <= at)
     }
 
     /// Whether `key` is kept; the placement over it is `by` from now on.
@@ -327,14 +335,33 @@ impl Kept {
 }
 
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
+    /// Placement `by` covers placed copy `key` from now on.
+    pub(super) fn cover(&mut self, key: usize, by: usize) {
+        if self.kept.hold > 0 {
+            self.kept.since.insert(key, self.sync_serial);
+        }
+        if !self.kept.covered_by(key, by) {
+            self.covered.insert(key, by);
+        }
+    }
+
     /// Whether another placement covers placed copy `key`, to be given up or kept.
     pub(super) fn is_covered(&self, key: usize) -> bool {
         self.covered.contains_key(&key) || self.kept.contains(key)
     }
 
+    /// Whether covered copies are held and the memory of texture `key` is that of another one placed
+    /// over it, as far as the host sees, whether `key` is held already or not yet: what is read there
+    /// is the other's picture, and entries still show this one. The other's pages, mapped for it, look
+    /// like the finer levels of this one.
+    pub(super) fn is_anothers(&self, key: usize) -> bool {
+        self.kept.hold > 0 && self.is_covered(key) && !self.named_now(key)
+    }
+
     /// `key` is gone or not covered any more. The placement that covered it.
     pub(super) fn uncover(&mut self, key: usize) -> Option<usize> {
         let kept = self.kept.forget(key);
+        self.kept.since.remove(&key);
         self.incoming.swap.no_clear(key);
         self.covered.remove(&key).or(kept)
     }
@@ -586,12 +613,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// The probes go round the marks: of what they found changed (`dirty` without `marked`), kept
-    /// copies are read as the marks say, never into the texture that is shown.
+    /// copies, and those that are to be held once nothing keeps them from it, are read as the marks
+    /// say, never into the texture that is shown.
     pub(super) fn leave_kept(&mut self, dirty: &mut FastSet<usize>, marked: &FastSet<usize>) {
-        if self.kept.is_empty() || !self.marks.on {
+        let covered = self.kept.hold > 0 && !self.covered.is_empty();
+        if self.kept.is_empty() && !covered || !self.marks.on {
             return;
         }
-        let found: Vec<usize> = dirty.iter().copied().filter(|k| self.kept.contains(*k) && !marked.contains(k)).collect();
+        let kept = |k: &usize| self.kept.contains(*k) || covered && self.covered.contains_key(k);
+        let found: Vec<usize> = dirty.iter().copied().filter(|k| kept(k) && !marked.contains(k)).collect();
         for key in found {
             if self.read_anew(key) {
                 dirty.remove(&key);

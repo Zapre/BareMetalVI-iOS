@@ -3242,8 +3242,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.forget_policy_range(old);
             if self.covered_clear && !self.covered_history.placed_over(key, old) {
                 self.uncover_used(old);
-            } else if !self.kept.covered_by(old, key) {
-                self.covered.insert(old, key);
+            } else {
+                self.cover(old, key);
             }
         }
     }
@@ -3613,7 +3613,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         frame: u64,
     ) -> Vec<Job> {
         let mut dirty = self.begin_sync();
-        let marked = if self.kept.is_empty() { FastSet::default() } else { dirty.clone() };
+        let marked = if self.kept.is_empty() && self.covered.is_empty() { FastSet::default() } else { dirty.clone() };
         let pools = self.host.memory();
         let phase_started = std::time::Instant::now();
         let (glyph_elapsed, glyph_visited, glyph_count) =
@@ -3787,8 +3787,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         keys.append(&mut finer);
         for key in keys {
             // The queue may outlive an owner or an intervening full-level copy. The pages of a kept
-            // covered copy are another texture's (`kept.rs`).
-            if !self.trimmed.contains(&key) || self.keeps_picture(key) {
+            // covered copy, or of one that is to be held, are another texture's (`kept.rs`).
+            if !self.trimmed.contains(&key) || self.keeps_picture(key) || self.is_anothers(key) {
                 continue;
             }
             // `BAREMETAL_TEXTURE_TOPS_WHEN_NAMED=1`: not before work names it (`tops`).
