@@ -377,3 +377,32 @@ fn a_walk_never_shows_an_empty_entry() {
     eprintln!("empty entries seen: {empties:?}");
     assert!(empties[0] > 1000 && empties[1] == 0, "{empties:?}");
 }
+
+/// The same after a long walk, when most held textures are small already: the quarter of the bound that
+/// pressure leaves is less than their count has. Before, as many as were past it, up to 4,600 with
+/// 128 MiB, were emptied in one sync.
+#[test]
+fn pressure_empties_no_small_ones_after_a_long_walk() {
+    const BLOCKS: usize = 240;
+    let mut w = World::new(BLOCKS, 24 * LARGE);
+    for i in 0..BLOCKS {
+        w.place(2 * i, 0x21);
+    }
+    submit(&mut w.t, &[]);
+    for i in 0..BLOCKS {
+        w.place(2 * i + 1, 0x77);
+        submit(&mut w.t, &[]);
+    }
+    for _ in 0..HEAP_READ_KEEP + 2 {
+        submit(&mut w.t, &[]);
+    }
+    let small = w.t.kept.cuts() as u64;
+    assert!(small * SMALL > 24 * LARGE / 4 / 4 * 3, "more than pressure leaves: {small}");
+    wire(&mut w.t, 7202);
+    for sync in 1..8 {
+        submit(&mut w.t, &[]);
+        let empty = (0..BLOCKS).filter(|&i| w.seen(2 * i) == 0).count();
+        assert_eq!((empty, w.t.kept.len()), (0, BLOCKS), "sync {sync}");
+    }
+    assert_eq!(w.t.kept.last_bytes, w.t.kept.bytes(), "all of them are small");
+}

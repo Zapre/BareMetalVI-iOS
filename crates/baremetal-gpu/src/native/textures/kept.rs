@@ -43,7 +43,9 @@
 //! those without smaller levels pass three quarters of the `n` MiB (6,144 small ones at 128), and it
 //! is the one of them unused longest; or more than [`CUTS`] would have to be made small in one sync
 //! and the bound is passed by a quarter. While wired memory is past its ceiling a quarter of the `n`
-//! MiB is kept, reached [`CUTS`] small ones a sync, not by clearing. Those work has named in the last
+//! MiB is kept, reached [`CUTS`] small ones a sync, not by clearing; only one without smaller levels
+//! is cleared for that quarter, never one of a page, of which thousands would go black together for
+//! the memory of a few large ones. Those work has named in the last
 //! 64 submissions are left alone, so with many of them the bytes pass the bound for that long: they
 //! are what the picture is drawn with.
 //!
@@ -420,11 +422,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
         }
-        // Clearing those frees little while larger ones are in use: they have a bound of their own.
+        // Clearing those frees little while larger ones are in use: they have a bound of their own,
+        // which for those of a page does not come down under pressure.
         passed = 0;
         while self.kept.last_bytes > most / 4 * 3 && passed < PASSES {
             let Some(key) = Kept::front(&mut self.kept.last, &self.kept.copies) else { break };
-            if self.is_busy(key) || !self.give_up(key, true) {
+            let stays = self.kept.last_bytes <= self.kept.hold / 4 * 3 && self.kept.copies[&key].bytes <= SMALL_HELD;
+            if stays || self.is_busy(key) || !self.give_up(key, true) {
                 passed += 1;
                 let used = self.used_at(key);
                 self.kept.to_the_back(key, true, used);
