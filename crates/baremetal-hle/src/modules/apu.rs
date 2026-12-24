@@ -181,16 +181,19 @@ struct State {
     closing: bool,
 }
 
-/// What the decoding thread leaves out, by the switches of a start.
+/// What the decoding thread leaves out or counts, by the switches of a start.
 #[derive(Clone, Copy, Default)]
 struct Lean {
     /// `BAREMETAL_SOUND_STOPPED_SKIP`: a packet whose sound the title stops behind it is not decoded.
     skip_stopped: bool,
+    /// `BAREMETAL_SOUND_REPEATS`: packets that were decoded before are counted for the log.
+    repeats: bool,
 }
 
 impl Lean {
     fn of_switches() -> Lean {
-        Lean { skip_stopped: baremetal_core::switches::SOUND_STOPPED_SKIP.on() }
+        use baremetal_core::switches;
+        Lean { skip_stopped: switches::SOUND_STOPPED_SKIP.on(), repeats: switches::SOUND_REPEATS.on() }
     }
 }
 
@@ -429,6 +432,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
     // Where a packet is decoded before the frames kept are copied out.
     let mut pcm = vec![0f32; MAX_FRAMES * 2];
     let mut left_out = LeftOut::new(Instant::now());
+    let mut repeats = lean.repeats.then(|| Repeats::new(streams, Instant::now()));
     loop {
         let (number, id, job, asked, stopped) = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,6 +481,9 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                     spare[d.channels() - 1].push(d);
                     watch.ended(stream);
                 }
+                if let Some(r) = &mut repeats {
+                    r.ended(stream);
+                }
             }
             Command::Reset => {
                 if let Some(d) = decoder {
@@ -498,7 +505,11 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
                     let packet = (result.error == S_OK)
                         // SAFETY: the title's packet, which was decoded just now.
                         .then(|| unsafe { std::slice::from_raw_parts(command.input, command.input_length as usize) });
-                    watch.packet(stream, asked, begun, Instant::now(), packet.map(|p| (p, result.frames)));
+                    let there = Instant::now();
+                    if let (Some(r), Some(p)) = (&mut repeats, packet) {
+                        r.packet(stream, p, there);
+                    }
+                    watch.packet(stream, asked, begun, there, packet.map(|p| (p, result.frames)));
                 }
                 None => {
                     result.error = INVALID_STREAM;
@@ -519,10 +530,13 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize, 
         let now = Instant::now();
         watch.log(now);
         left_out.log(now);
+        if let Some(r) = &mut repeats {
+            r.log(now);
+        }
     }
 }
 
-/// Time between two lines of [`LeftOut`].
+/// Time between two lines of [`LeftOut`] and of [`Repeats`].
 const TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Packets of stopped sounds that were not decoded (`BAREMETAL_SOUND_STOPPED_SKIP`), for a line when there were any.
@@ -550,6 +564,81 @@ impl LeftOut {
             tracing::info!(packets = self.packets, "audio decoder: packets of sounds the title had stopped were not decoded (BAREMETAL_SOUND_STOPPED_SKIP)");
         }
         *self = LeftOut::new(now);
+    }
+}
+
+/// How long a packet's bytes are remembered by [`Repeats`], and the most of them.
+const REPEAT_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+const REPEATS_KEPT: usize = 250_000;
+
+/// `BAREMETAL_SOUND_REPEATS`: how many of the packets decoded had been decoded within the last minute, with the
+/// same bytes. A loop and a sound played again give the same packets; a store of their samples would give them
+/// without the decoder. The decoder's output also hangs on the packets before, so those whose packet before was
+/// the same too are counted by themselves: only they could come from a store unchanged.
+struct Repeats {
+    since: Instant,
+    /// A packet's bytes: when they were last decoded, and the packet before them on that stream.
+    seen: std::collections::HashMap<u64, (Instant, u64)>,
+    /// The last packet of each stream, 0 before its first.
+    last: Vec<u64>,
+    counts: RepeatCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RepeatCounts {
+    packets: u32,
+    /// With the same bytes as one of the last minute.
+    again: u32,
+    /// Of those, behind the same packet as then.
+    again_in_place: u32,
+}
+
+impl Repeats {
+    fn new(streams: usize, now: Instant) -> Repeats {
+        Repeats { since: now, seen: std::collections::HashMap::new(), last: vec![0; streams], counts: RepeatCounts::default() }
+    }
+
+    fn ended(&mut self, stream: usize) {
+        self.last[stream] = 0;
+    }
+
+    fn packet(&mut self, stream: usize, bytes: &[u8], now: Instant) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let this = hash.finish() | 1;
+        let before = std::mem::replace(&mut self.last[stream], this);
+        self.counts.packets += 1;
+        if let Some(&(when, then_before)) = self.seen.get(&this)
+            && now.saturating_duration_since(when) < REPEAT_WITHIN
+        {
+            self.counts.again += 1;
+            self.counts.again_in_place += u32::from(then_before == before);
+        }
+        if self.seen.len() < REPEATS_KEPT || self.seen.contains_key(&this) {
+            self.seen.insert(this, (now, before));
+        }
+    }
+
+    /// The counts of the last ten seconds, once they are over.
+    fn due(&mut self, now: Instant) -> Option<RepeatCounts> {
+        if now.saturating_duration_since(self.since) < TOLD_EVERY {
+            return None;
+        }
+        self.since = now;
+        self.seen.retain(|_, (when, _)| now.saturating_duration_since(*when) < REPEAT_WITHIN);
+        Some(std::mem::take(&mut self.counts)).filter(|c| c.packets > 0)
+    }
+
+    fn log(&mut self, now: Instant) {
+        let Some(c) = self.due(now) else { return };
+        tracing::info!(
+            packets = c.packets,
+            again = c.again,
+            again_in_place = c.again_in_place,
+            remembered = self.seen.len(),
+            "sound: packets decoded in ten seconds, and those whose bytes were decoded within the minute before (BAREMETAL_SOUND_REPEATS)"
+        );
     }
 }
 
@@ -1175,7 +1264,7 @@ mod tests {
     fn a_packet_of_a_sound_stopped_behind_it_is_not_decoded() {
         let packet = tone_packet(700.0);
         for skip in [true, false] {
-            let (handle, base) = connected(4, 2, Lean { skip_stopped: skip });
+            let (handle, base) = connected(4, 2, Lean { skip_stopped: skip, repeats: false });
             // SAFETY: inside the connection memory.
             unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
             let give = |command: *const CommandId| assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
@@ -1263,5 +1352,41 @@ mod tests {
         state.queued[1] = 2;
         assert_eq!(file(&mut state, 2, id(DEACTIVATE, 1), Command::Deactivate, now), Err(QUEUE_FULL));
         assert_eq!(state.stopping, [0, 0, 0]);
+    }
+
+    /// A loop gives its packets again behind the same ones; the same packet in another place is told from that;
+    /// what is older than a minute is new again.
+    #[test]
+    fn packets_decoded_before_are_counted() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut repeats = Repeats::new(2, start);
+        let play = |repeats: &mut Repeats, stream: usize, from: u64, packets: &[u8]| {
+            for (i, p) in packets.iter().enumerate() {
+                repeats.packet(stream, &[*p, 9, 9], at(from + 20 * i as u64));
+            }
+        };
+        play(&mut repeats, 0, 0, &[1, 2, 3, 4]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 4, again: 0, again_in_place: 0 });
+        // The loop once more: its first packet now follows its last, the rest follow as they did.
+        play(&mut repeats, 0, 80, &[1, 2, 3, 4]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 8, again: 4, again_in_place: 3 });
+        // And again: now the first follows the last as it did the time before.
+        play(&mut repeats, 0, 160, &[1, 2, 3, 4]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 12, again: 8, again_in_place: 7 });
+        // Another stream plays two of the packets, each behind another packet than before.
+        play(&mut repeats, 1, 240, &[2, 4]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 14, again: 10, again_in_place: 7 });
+        repeats.ended(1);
+        play(&mut repeats, 1, 300, &[7, 7]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 16, again: 11, again_in_place: 7 });
+        assert_eq!(repeats.due(at(9_999)), None);
+        assert_eq!(repeats.due(at(10_000)), Some(RepeatCounts { packets: 16, again: 11, again_in_place: 7 }));
+        assert_eq!(repeats.due(at(20_000)), None, "nothing was decoded");
+        // After more than a minute the packets are not remembered.
+        play(&mut repeats, 0, 70_000, &[1, 2]);
+        assert_eq!(repeats.counts, RepeatCounts { packets: 2, again: 0, again_in_place: 0 });
+        repeats.due(at(140_000));
+        assert!(repeats.seen.is_empty());
     }
 }
