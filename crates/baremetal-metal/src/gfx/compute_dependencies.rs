@@ -62,16 +62,6 @@ impl PoolRanges {
     pub(super) fn backing(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Pools>> {
         self.0.get().map(|p| p.borrow())
     }
-
-    /// [`Self::backing`] laid out for lookups by interval, which a buffer that came or went since
-    /// the last plan undid.
-    pub(super) fn settled(&self) -> Option<std::cell::Ref<'_, super::alias_ranges::Pools>> {
-        let pools = self.0.get()?;
-        if !pools.borrow().is_settled() {
-            pools.borrow_mut().settle();
-        }
-        Some(pools.borrow())
-    }
 }
 
 #[derive(Default)]
@@ -282,9 +272,9 @@ mod tests {
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
-        // A plan's lookups are laid out anew after a buffer went.
-        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (1010, 1020));
+        // A plan's lookups follow a buffer that went.
+        assert_eq!(pools.backing().unwrap().compared_near(410, 420), (1010, 1020));
         pools.0.get().unwrap().borrow_mut().remove(&400);
-        assert_eq!(pools.settled().unwrap().compared_near(410, 420), (410, 420));
+        assert_eq!(pools.backing().unwrap().compared_near(410, 420), (410, 420));
     }
 }

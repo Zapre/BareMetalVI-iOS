@@ -253,7 +253,7 @@ impl NearMode {
 }
 
 /// [`collector`] from the intervals looked up lately ([`alias_ranges::Pools`]), which outlive a
-/// plan and go when a buffer comes or goes. `VERIFY`: from the tree, with what the
+/// plan and go when a buffer comes or goes there. `VERIFY`: from the tree, with what the
 /// intervals say beside it.
 pub(super) fn near_collector<const VERIFY: bool>(
     out: &mut Vec<Access>,
@@ -620,7 +620,6 @@ mod tests {
             })
             .collect();
         for gone in 0..40u64 {
-            pools.settle();
             let (mut tree, mut near, mut verify) = (vec![], vec![], vec![]);
             collect::<true>(&mut tree, Some(pools.map()), &raw);
             for a in &raw {
@@ -683,7 +682,7 @@ mod tests {
                 })
                 .collect();
             let mut out = Vec::new();
-            let mut times = [[0.0f64; 9]; 2];
+            let mut times = [[0.0f64; 9]; 3];
             for i in 0..9 {
                 let t = Instant::now();
                 for plan in &plans {
@@ -701,13 +700,17 @@ mod tests {
                     }
                 }
                 times[0][i] = t.elapsed().as_secs_f64() * 1e3;
-                // The loader's mappings: a run comes or goes ~6 times a picture.
+                // The loader's mappings: runs come or go ~6 times a picture, or before every submission.
+                for (n, every, runs) in [(1, 25, 1), (2, 5, 12)] {
                 let t = Instant::now();
                 for (p, plan) in plans.iter().enumerate() {
-                    if p % 25 == 0 {
-                        pools.insert(1, (2, 3));
+                    if p % every == 0 {
+                        for k in 0..runs {
+                            let (at, shown) = pools.map().range(bases[(p * 97 + k * 31) % bases.len()].0..).next().map(|(&at, &shown)| (at, shown)).unwrap();
+                            pools.remove(&at);
+                            pools.insert(at, shown);
+                        }
                     }
-                    pools.settle();
                     for raw in plan {
                         out.clear();
                         let mut f = near_collector::<false>(&mut out, &pools);
@@ -716,10 +719,11 @@ mod tests {
                         black_box(&out);
                     }
                 }
-                times[1][i] = t.elapsed().as_secs_f64() * 1e3;
+                times[n][i] = t.elapsed().as_secs_f64() * 1e3;
+                }
             }
             times.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
-            println!("{pairs} pairs and {views} views a dispatch, ms a picture: before {:.2}, after {:.2}", times[0][4], times[1][4]);
+            println!("{pairs} pairs and {views} views a dispatch, ms a picture: before {:.2}, after {:.2}, with buffers moving before each submission {:.2}", times[0][4], times[1][4], times[2][4]);
         }
     }
 

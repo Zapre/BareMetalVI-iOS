@@ -171,11 +171,7 @@ pub(super) fn plan<'d, 'r>(
     // fresh map, including intervening pool releases and remaps.
     static NEAR: std::sync::OnceLock<NearMode> = std::sync::OnceLock::new();
     let near = *NEAR.get_or_init(|| NearMode::of(&baremetal_core::switches::HAZARD_NEAR.value()));
-    let backing = match near {
-        _ if !buffer_barriers => None,
-        NearMode::Off => metal.compute_pool_ranges.backing(),
-        NearMode::On | NearMode::Verify => metal.compute_pool_ranges.settled(),
-    };
+    let backing = if buffer_barriers { metal.compute_pool_ranges.backing() } else { None };
     let mut lookups = backing
         .as_deref()
         .filter(|_| near == NearMode::Off && dispatches.len() >= 3)
