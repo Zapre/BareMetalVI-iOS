@@ -3,7 +3,7 @@
 
     python tools/lift-win/rebuild.py <work folder> <base dist folder> <out dist folder>
         --units <folder> [--units <folder> ...] [--flag=-DX ...] [--drop=-DX ...] [--librt <dylib>]
-        [--order <file>] [--reuse <work folder>] [--jobs 8] [--compile-only]
+        [--order <file>] [--reuse <work folder> ...] [--jobs 8] [--compile-only]
 
 --units   folders that hold tu_*.c, table.c and rt_unit.c of one image (tighten.py writes the tu_*.c). A file in a later
           folder stands in for the one of the same name in an earlier folder.
@@ -11,7 +11,8 @@
 --order   an lld order file: function symbols, one per line, in the order the image shall hold them.
 --reuse   the work folder of an earlier build, only read: a unit whose text, with that build's own header and flags, is what
           an object there was made from is not compiled, the object is linked. For a change of a few units (and of helpers
-          that give the same results): the other units keep the older header's code.
+          that give the same results): the other units keep the older header's code. Several times for a build that
+          itself reused another's objects: the first folder that has a unit's object gives it.
 --librt   the runtime to link against and to pack, instead of the base dist's.
 
 The header is crates/baremetal-recomp/src/rt.h and rt_vec.h of this checkout, joined as the lifter joins them. A unit is
@@ -57,7 +58,7 @@ def main():
     ap.add_argument('--drop', action='append', default=[])
     ap.add_argument('--librt', type=lambda p: Path(p).resolve())
     ap.add_argument('--order', type=lambda p: Path(p).resolve())
-    ap.add_argument('--reuse', type=lambda p: Path(p).resolve())
+    ap.add_argument('--reuse', action='append', default=[], type=lambda p: Path(p).resolve())
     ap.add_argument('--stem', default='game_scarlett_master', help='the library to build, lib<stem>.dylib')
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--compile-only', action='store_true')
@@ -109,16 +110,20 @@ def main():
         c.unlink()
         return n, stamp, wall, cpu, out if rc else None
     reused = {}
-    if a.reuse:
-        old_text = (a.reuse / 'hdr' / 'rt.h').read_bytes()
-        old_flags = re.search(r'flags: (.*)', (a.reuse / 'report.txt').read_text())[1].strip()
-        old = json.loads((a.reuse / 'stamps.json').read_text())
+    for reuse in a.reuse:
+        old_text = (reuse / 'hdr' / 'rt.h').read_bytes()
+        old_flags = re.search(r'flags: (.*)', (reuse / 'report.txt').read_text())[1].strip()
+        old = json.loads((reuse / 'stamps.json').read_text())
+        found = 0
         for n in names:
+            if n in reused:
+                continue
             own = old_flags + ('' if n == 'rt_unit.c' else ' -DRT_IMG_CONST')
-            o = a.reuse / 'obj' / n.replace('.c', '.o')
+            o = reuse / 'obj' / n.replace('.c', '.o')
             if old.get(n) == hashlib.sha256(b'\0'.join([src[n].read_bytes(), old_text, own.encode()])).hexdigest() and o.exists():
                 reused[n] = o
-        R.note(f'{len(reused)} objects from {a.reuse} (header {hashlib.sha256(old_text).hexdigest()[:16]})')
+                found += 1
+        R.note(f'{found} objects from {reuse} (header {hashlib.sha256(old_text).hexdigest()[:16]})')
     todo = [n for n in names if n not in reused]
     start, cpu_total, slowest, made = time.monotonic(), 0.0, (0.0, ''), 0
     with cf.ThreadPoolExecutor(a.jobs) as pool:

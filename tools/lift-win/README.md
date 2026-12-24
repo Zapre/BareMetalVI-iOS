@@ -276,6 +276,37 @@ unset or 0 gives the title's own loop. The tool checks a digest of the title's f
 `check/stream_check.py` runs the changed functions beside the unchanged ones on this PC, with models in place of the
 functions they call.
 
+## Long steps of the title's world: `step_patch.py`
+
+The host can let the title's world step by the time a frame took, up to 250 ms (`BAREMETAL_WORLD_STEP_MS`,
+`crates/baremetal-hle/src/modules/title_clock.rs`). The title's own longest step is 1/15 s, and one of its smoothings
+is only right for short steps: f_102ffa0 takes a point it keeps for each person 18 times the step of the way to its
+goal, without a limit. From 1/9 s on the point never comes to rest and swings by 0.75 around its goal in every frame.
+`step_patch.py` writes the one changed unit:
+
+```
+python tools\lift-win\step_patch.py --units <units> [--units <other patched units>] <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units ... --units <patched> --reuse <work of the base's build>
+python tools\lift-win\check\step_check.py --units <the same folders> <patched> <lift input>\<stem>.exe <check folder>
+python tools\lift-win\check\step_objects.py <the unit's object in the base's build> <work>\obj\tu_00037.o
+```
+
+`step_patch.h` holds the change: the share of the way is min(1, 18 * step). Up to 1/18 s nothing changes, bit for bit;
+from there on the point is at its goal after the frame, which is what the title's own code gives at 1/18 s. Between
+1/18 and 1/9 s the title's code passes the goal and swings back to it over some frames; the changed code does not. The
+changed library exports `rt_step_most_ms` (250), and the host asks only a library that has it for a step over 100 ms:
+with any other library a longer step asked for is cut to 100 ms, with a line in the log.
+
+The tool checks a digest of the title's function and of the three constants the change rests on, takes the unit in the
+lifter's, `tighten.py`'s or `hot_patch.py`'s form, and stops unless the product of step and 18 is there once and is used
+as the share of the way (`check/step_patch_test.py` tests the refusals on text written for it). `check/step_check.py`
+runs the title's own x86-64 code, its lifted C and the changed lifted C on this PC, with models in place of the functions
+they call: the lifted C is the title's code bit for bit, the change is the unchanged code wherever 18 * step is 1 or
+less, and beyond it the title's code at the step that is the whole way; frames in a row show the swing before and the
+rest after. Given the unchanged unit for both sides it fails. `check/step_objects.py` says what the change did to the
+unit's object: one function, a compare and a select. `rebuild.py --reuse` may be given several times, for a base that
+itself reused another build's objects; the first folder that has a unit's object gives it.
+
 ## An entry probe in a few lifted functions: `probe.py`
 
 `probe.py` makes a dist folder in which a few lifted functions log their guest registers, and memory reached from
