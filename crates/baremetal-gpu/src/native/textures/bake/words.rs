@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::native::list::TextureWords;
+use std::collections::VecDeque;
 
 /// What was read on the way: a held segment's result holds while these stay the same.
 pub(super) enum Read<'r, B: GraphicsBackend> {
@@ -81,8 +82,8 @@ const TABLE_BYTES: u32 = 64 << 10;
 #[derive(Default)]
 pub(super) struct Tables {
     serial: u64,
-    /// Address, size, and where it is in `bytes` (none: it cannot be read at once).
-    at: Vec<(u64, u32, Option<usize>)>,
+    /// Address, size, and where it is in `bytes` with a hash of it (none: it cannot be read at once).
+    at: Vec<(u64, u32, Option<(usize, u64)>)>,
     bytes: Vec<u8>,
 }
 
@@ -97,10 +98,10 @@ impl Tables {
         self
     }
 
-    /// The word at byte `at` of the table of `size` bytes at `address`.
-    fn word(&mut self, memory: &PoolTable, address: u64, size: u32, at: u32) -> Option<[u8; 4]> {
+    /// Where the table of `size` bytes at `address` is in `bytes`, and its hash.
+    fn table(&mut self, memory: &PoolTable, address: u64, size: u32) -> Option<(usize, u64)> {
         let known = self.at.iter().find(|t| (t.0, t.1) == (address, size)).map(|t| t.2);
-        let start = known.unwrap_or_else(|| {
+        known.unwrap_or_else(|| {
             let start = self.bytes.len();
             let there = size <= TABLE_BYTES && {
                 self.bytes.resize(start + size as usize, 0);
@@ -109,10 +110,15 @@ impl Tables {
             if !there {
                 self.bytes.truncate(start);
             }
-            let start = there.then_some(start);
-            self.at.push((address, size, start));
-            start
-        })?;
+            let table = there.then(|| (start, HeldHashMode::Fast.bytes(&self.bytes[start..]).used));
+            self.at.push((address, size, table));
+            table
+        })
+    }
+
+    /// The word at byte `at` of that table.
+    fn word(&mut self, memory: &PoolTable, address: u64, size: u32, at: u32) -> Option<[u8; 4]> {
+        let start = self.table(memory, address, size)?.0;
         self.bytes[start + at as usize..].first_chunk().copied()
     }
 }
@@ -120,7 +126,8 @@ impl Tables {
 #[allow(clippy::too_many_arguments)]
 /// Calls `found` with each texture index `words` give for a draw with `roots` and the material slot it is
 /// of, and `read` with what was read for
-/// them; `again` as for [`TextureWords::follow`]. `values` is kept between calls for its room. `tables` has what
+/// them; `again` as for [`TextureWords::follow`], and with a number of all they are made of, wherever that is, if
+/// they are of tables of records in `tables`. `values` is kept between calls for its room. `tables` has what
 /// this submission read of the tables of records, if it is to be used.
 pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
     host: &crate::native::host::NativeHost<B>,
@@ -128,9 +135,9 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
     words: &TextureWords,
     roots: impl Iterator<Item = (usize, RootRef<'a, B>)> + Clone,
     values: &mut Vec<Option<u32>>,
-    mut tables: Option<&mut Tables>,
+    tables: Option<&mut Tables>,
     mut read: impl FnMut(Read<'_, B>),
-    again: impl FnOnce(u64) -> bool,
+    again: impl FnOnce(u64, Option<u64>) -> bool,
     mut found: impl FnMut(usize, u32),
 ) {
     let root = |slot: u8| roots.clone().find_map(|(i, r)| (i == usize::from(slot)).then_some(r));
@@ -138,6 +145,7 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
     let views: [std::cell::Cell<Option<OnTheWay>>; 8] = Default::default();
     let next = std::cell::Cell::new(0);
     let read = std::cell::RefCell::new(&mut read);
+    let tables = std::cell::RefCell::new(tables);
     let view = |table: u8, entry: u32| {
         if let Some(known) = views.iter().filter_map(|v| v.get()).find(|v| (v.0, v.1) == (table, entry)) {
             return known.2;
@@ -174,7 +182,7 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             let address = address.checked_add(u64::from(at))?;
             let mut word = [0; 4];
-            let held = tables.as_mut().and_then(|t| t.word(memory, address - u64::from(at), size, at));
+            let held = tables.borrow_mut().as_mut().and_then(|t| t.word(memory, address - u64::from(at), size, at));
             let there = held.is_some() || read_title_bytes(memory, address, &mut word);
             word = held.unwrap_or(word);
             read.borrow_mut()(Read::Word(address, there.then_some(word)));
@@ -183,10 +191,18 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
         |table, entry| view(table, entry).map(|(_, size, record)| (record, size)),
         // The same numbers in the buffer of another table are another place.
         |place| {
+            let mut made_of = words.of_records().then_some(place);
             if words.of_records() {
-                words.slot_views().for_each(|(table, entry)| _ = view(table, entry));
+                for (table, entry) in words.slot_views() {
+                    let of = view(table, entry);
+                    made_of = made_of.and_then(|h| {
+                        let (address, size, record) = of?;
+                        let bytes = tables.borrow_mut().as_mut()?.table(memory, address, size)?.1;
+                        Some(super::fold(super::fold(h, bytes), u64::from(size) << 32 | u64::from(record)))
+                    });
+                }
             }
-            again(views.iter().filter_map(|v| v.get()?.2).fold(place, |h, (address, ..)| super::fold(h, address)))
+            again(views.iter().filter_map(|v| v.get()?.2).fold(place, |h, (address, ..)| super::fold(h, address)), made_of)
         },
         |word, slot| found(texture_index(word.to_le_bytes()), slot),
     );
@@ -196,18 +212,26 @@ pub(super) fn follow<'a, B: PresentBackend + DescriptorBackend + 'a>(
 /// [`super::super::HEAP_READ_KEEP`], for which none of them is given up.
 const AGAIN: u64 = 8;
 
+/// Tables whose textures are kept, so that the same bytes are not gone through again.
+const LISTS: usize = 16;
+
 /// Room kept between the draws of a scan, and which materials were named lately.
 #[derive(Default)]
 pub(super) struct Memo {
     values: Vec<Option<u32>>,
     named: HashMap<(u64, u64), u64>,
-    /// The textures of a table's records, and what they and their heap entries were when they were last
-    /// named, by heap and place as in `named`: with the submission of that.
+    /// The textures of a table's records, and what their heap entries were when they were last
+    /// named, by heap and what the table holds (the title writes the same one to another place for each picture):
+    /// with the submission of that.
     found: Vec<(usize, u32)>,
     records: HashMap<(u64, u64), (u64, u64)>,
     tables: Tables,
     /// The scan is a second look at work another one saw ([`Memo::forget`]).
     pub(super) again: bool,
+    /// What was found in the last tables, by what they hold.
+    lists: VecDeque<(u64, Vec<(usize, u32)>)>,
+    /// Those named since the last call of [`Self::take_layers`], by heap.
+    layers: Vec<(u64, usize)>,
     /// The tables of records a scan of a list on its own has read.
     alone: HashSet<(u64, u64)>,
 }
@@ -223,6 +247,17 @@ impl Memo {
     /// A scan begins.
     pub(super) fn new_scan(&mut self) {
         self.alone.clear();
+        self.layers.clear();
+    }
+
+    /// The entries of heap `start` that were named as textures of a table's records.
+    pub(super) fn take_layers(&mut self, start: u64) -> Vec<usize> {
+        self.layers.extract_if(.., |l| l.0 == start).map(|l| l.1).collect()
+    }
+
+    /// The same of another scan are this one's.
+    pub(super) fn add_layers(&mut self, of: &mut Self) {
+        self.layers.append(&mut of.layers);
     }
 
     #[cfg(any(test, target_vendor = "apple"))]
@@ -251,13 +286,16 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
 ) {
     if memo.named.len() > 1 << 14 {
         memo.named.clear();
+    }
+    if memo.records.len() > 1 << 10 {
         memo.records.clear();
     }
-    let Memo { values, named, found: textures, records, tables, alone, .. } = memo;
+    let Memo { values, named, found: textures, records, tables, alone, lists, layers, .. } = memo;
     textures.clear();
     for (w, of_records) in of(b) {
         let mut at = 0;
-        let again = |place: u64| {
+        let (mut same, mut listed, mut gone_through) = (None, None, false);
+        let again = |place: u64, made_of: Option<u64>| {
             at = place;
             if !once {
                 return !of_records || alone.insert((heap.start, place));
@@ -267,25 +305,49 @@ pub(super) fn name<'a, B: PresentBackend + DescriptorBackend + 'a>(
             let due = *last == u64::MAX || !(*last..*last + if of_records { 1 } else { AGAIN }).contains(&serial);
             if due {
                 *last = serial;
+                same = made_of;
+                listed = made_of.and_then(|m| lists.iter().position(|l| l.0 == m));
+                gone_through = listed.is_none();
             }
-            due
+            gone_through
         };
         if !of_records || !once {
             let tables = of_records.then(|| tables.of(serial));
-            follow(host, memory, w, roots.clone(), values, tables, &mut read, again, |index, _| if !of_records || records_on() { found(index) });
+            follow(host, memory, w, roots.clone(), values, tables, &mut read, again, |index, slot| {
+                if !of_records {
+                    return found(index);
+                }
+                // For the trace.
+                textures.push((index, slot));
+                if records_on() {
+                    layers.push((heap.start, index));
+                    found(index);
+                }
+            });
             continue;
         }
         textures.clear();
         follow(host, memory, w, roots.clone(), values, Some(tables.of(serial)), &mut read, again, |index, slot| textures.push((index, slot)));
+        match (listed, same) {
+            (Some(at), _) => textures.clone_from(&lists[at].1),
+            (None, Some(same)) if gone_through => {
+                lists.truncate(LISTS - 1);
+                lists.push_front((same, textures.clone()));
+            }
+            _ => {}
+        }
         textures.retain(|t| t.0 < heap.count);
         if textures.is_empty() || !records_on() {
             continue;
         }
         let state = textures.iter().fold(0, |h, &(index, _)| super::fold_record(super::fold(h, index as u64), &host.entry_record(heap, index)));
-        let last = records.entry((heap.start, at)).or_insert((state, u64::MAX));
+        let last = records.entry((heap.start, same.unwrap_or(at))).or_insert((state, u64::MAX));
         if last.0 != state || last.1 == u64::MAX || !(last.1..last.1 + AGAIN).contains(&serial) {
             *last = (state, serial);
-            textures.iter().for_each(|t| found(t.0));
+            for t in textures.iter() {
+                layers.push((heap.start, t.0));
+                found(t.0);
+            }
         }
     }
 }

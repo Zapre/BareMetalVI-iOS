@@ -2508,6 +2508,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 indices.sort_unstable();
                 self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
+                for index in scan.far_words.take_layers(heap_start) {
+                    if let Some((key, _)) = self.host.entry_texture(&heap, index) {
+                        let owner = self.owner_of(key);
+                        self.marks.composed(self.sharing_object(owner).unwrap_or(owner), self.sync_serial);
+                    }
+                }
             }
         }
         self.restore_bake_scan_scratch(scan);
@@ -2696,6 +2702,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scanned += 1;
             let (found, fp, bufs, deps) =
                 self.fresh_found(&mut sub, list, hash_mode);
+            scan.far_words.add_layers(&mut sub.far_words);
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
         }

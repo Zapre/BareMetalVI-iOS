@@ -57,6 +57,24 @@ fn a_layer_whose_bytes_changed_unheard_is_told() {
     HERE.set(false);
 }
 
+/// A list that waited for another queue is composed in a submission that reads no table: what its layers are then is
+/// told as well.
+#[test]
+fn pages_of_a_list_that_waited_are_told() {
+    HERE.set(true);
+    GROUND.take();
+    RECORDS_HERE.set(Some(false));
+    let (mut d, key) = page();
+    compose(&mut d);
+    cover(&mut d, MASK, key, LAYER_AT);
+    let lists = d.lists("page", baremetal_backend::resources::DrawCall::Mesh { groups: [1, 1, 1] });
+    d.s.t.trace_ground(&lists);
+    let lines = LINES_HERE.take();
+    assert_eq!(with(&lines, "wrong: emptied_as_covered=1"), 1, "{lines:?}");
+    RECORDS_HERE.set(None);
+    HERE.set(false);
+}
+
 /// Off, nothing is looked at.
 #[test]
 fn without_the_switch_there_is_no_line() {
