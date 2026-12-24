@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Puts cheaper forms of the title's sound mixer loops (sound_patch.h) into the lifted units that hold them.
 
-    python tools/lift-win/sound_patch.py --units <folder> [--units <folder> ...] <image.exe> <out folder> [--only fast|own]
+    python tools/lift-win/sound_patch.py --units <folder> [--units <folder> ...] <image.exe> <out folder>
+        [--only fast|own|program]
 
 --units   folders with the lift's tu_*.c. A file in a later folder stands in for the one of the same name in an earlier
           one, as in rebuild.py: give the folder of another patch after the lift's own.
---only    fast: only the plain forms in the listed functions; own: only the loops written by hand.
+--only    fast: only the plain forms in the listed functions; own: only the loops written by hand; program: only the
+          plain forms in the interpreter of the title's synthesizer programs (a layer of its own: one more unit, for an
+          image that has the others already).
 
 Writes the changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out folder>.
 The units may be the lifter's or tighten.py's. What changes is in sound_patch.h, how it was checked in
@@ -36,6 +39,15 @@ FAST = {
     'tu_00234.c': ['5594c50'],                               # the reverbs with one channel
     'tu_00235.c': ['55d6820', '55d6280', '55d7930', '55d71c0', '55d7120'],  # steps of the title's effect programs
 }
+# A layer of its own (--only program): the interpreter that runs a voice's or a bus's synthesizer program for one block. It
+# is the mixer's hottest function (4.3 of the 47 points of a core the mixer's thread took in the boat scene), and every one
+# of its 978 loads and stores of four samples has a barrier of its own. It is only called from the two functions that the
+# mixing of a block reaches (f_4e38b40 for a voice, f_4e59c00 for a bus), it holds no lock and no flag another thread waits
+# for, and the steps it calls (tu_00235 above) have had the plain forms since the first version: they work on the same
+# buffers under the same hand-over.
+PROGRAM = {
+    'tu_00000.c': ['40ec0'],
+}
 # Loops written by hand: unit: (part of the header, {function: [(anchor, line to add behind it)]}); '' is the function's
 # first line.
 OWN = {
@@ -53,6 +65,8 @@ READ = [(0x4d9f6c0, 0xfe), (0x4dccdd0, 0xf4), (0x4dcd260, 0x2d1), (0x4dcd540, 0x
         (0x5336eb0, 0x150), (0x5337000, 0x17b), (0x5337180, 0xbf9), (0x5594c50, 0xcce), (0x55d6280, 0x1f4), (0x55d6820, 0x23f),
         (0x55d7120, 0x49), (0x55d71c0, 0xbd), (0x55d7930, 0x10b)]
 DIGEST = '2e76eaba84254601163946f1d77949a0500d5e03e5a033a4b9fb81fbae300318'
+READ_PROGRAM = [(0x40ec0, 0x5052)]
+DIGEST_PROGRAM = '82f3ece1f7f241b2f87a5dd4b403e2733f72b5cb61852805a297f9a66eb90d41'
 # Where a block's data goes from one thread to the other: unit, function, what must be there in this order.
 SEQ = r'__ATOMIC_SEQ_CST\)'
 TAKE = SEQ[:-2] + ', ' + SEQ
@@ -78,14 +92,14 @@ PLACE = 'f_4dcd540(c)'
 FORBIDDEN = re.compile(r'__atomic|gs_base|RT_LOCK|casal|yield')
 
 
-def digest(exe: Path):
-    """SHA-256 over the code in READ, from the file (no load-time patch touches these functions)."""
+def digest(exe: Path, read=None):
+    """SHA-256 over the code in READ (or `read`), from the file (no load-time patch touches these functions)."""
     d = exe.read_bytes()
     pe = struct.unpack_from('<I', d, 0x3c)[0]
     n, opt = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
     sections = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(n)]
     h = hashlib.sha256()
-    for rva, size in READ:
+    for rva, size in READ if read is None else read:
         at = next(raw + rva - va for vsize, va, rawsize, raw in sections if va <= rva and rva + size <= va + rawsize)
         h.update(d[at:at + size])
     return h.hexdigest()
@@ -125,8 +139,8 @@ def patch(unit: str, text: str, header: str, only=None):
     lines = text.split('\n')
     at = {m[1]: i for i, l in enumerate(lines) if (m := START.match(l))}
     order = sorted(at.values()) + [len(lines)]
-    fast = FAST.get(unit, []) if only != 'own' else []
-    part, own = OWN.get(unit, ('', {})) if only != 'fast' else ('', {})
+    fast = (FAST.get(unit, []) if only in (None, 'fast') else []) + (PROGRAM.get(unit, []) if only in (None, 'program') else [])
+    part, own = OWN.get(unit, ('', {})) if only in (None, 'own') else ('', {})
     new, add = list(lines), {}
 
     def span(name):
@@ -173,13 +187,16 @@ def main():
     ap.add_argument('--units', action='append', required=True, type=lambda p: Path(p).resolve())
     ap.add_argument('exe', type=Path)
     ap.add_argument('out', type=lambda p: Path(p).resolve())
-    ap.add_argument('--only', choices=['fast', 'own'])
+    ap.add_argument('--only', choices=['fast', 'own', 'program'])
     a = ap.parse_args()
     if a.out == ROOT or ROOT in a.out.parents or a.out in a.units:
         sys.exit(f'{a.out} must be outside the repository and not an input folder.')
     got = digest(a.exe)
-    if got != DIGEST:
+    if a.only != 'program' and got != DIGEST:
         sys.exit(f'{a.exe}: the mixer functions are not the ones these changes were made for (digest {got})')
+    got = digest(a.exe, READ_PROGRAM)
+    if a.only in (None, 'program') and got != DIGEST_PROGRAM:
+        sys.exit(f'{a.exe}: the interpreter of the synthesizer programs is not the one this change was made for (digest {got})')
     find = lambda unit: next((d / unit for d in reversed(a.units) if (d / unit).exists()), None)
     for unit, name, places in HANDOVER:
         src = find(unit)
@@ -188,7 +205,8 @@ def main():
             sys.exit(f'the order between the two mixing threads is not certain: {wrong}')
     header = (HERE / 'sound_patch.h').read_text(encoding='utf-8')
     a.out.mkdir(parents=True, exist_ok=True)
-    for unit in sorted({**(FAST if a.only != 'own' else {}), **(OWN if a.only != 'fast' else {})}):
+    for unit in sorted({**(FAST if a.only in (None, 'fast') else {}), **(OWN if a.only in (None, 'own') else {}),
+                        **(PROGRAM if a.only in (None, 'program') else {})}):
         src = find(unit)
         if src is None:
             sys.exit(f'{unit} is in none of the folders')
