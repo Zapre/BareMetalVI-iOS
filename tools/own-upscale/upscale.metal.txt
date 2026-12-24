@@ -1,0 +1,131 @@
+// The title's last upscale (CS_TAA2_Resolve) with a third of its texture reads. The plan beside this file says
+// what is bound; docs/switches/BAREMETAL_OWN_LIGHT.md, "The upscale", what it does and does not do.
+// tests/upscale_shader.rs in baremetal-metal runs this text on the CPU.
+#include <metal_stdlib>
+using namespace metal;
+
+// Words 0 to 47 are the front of the title's own constants (r1.22), as they lie there.
+struct Up {
+    float2 render;      // 0x00: width and height in render pixels
+    float2 render_part; // 0x08: 1 / them
+    float4 unused_10;
+    float2 output;      // 0x20: the same of the picture that is made
+    float2 output_part;
+    float4 unused_30;
+    float2 shake;       // 0x40: texel k of this frame was drawn for the place k + 0.5 + shake
+    uint masks;         // 0x48: the two masks are in use; 0: they are written as 0
+    uint unused_4c;
+    float4 unused_50;
+    uint2 unused_60;
+    uint packed;        // 0x68: the kept picture is packed 9-9-9-5; 0: four 16-bit floats
+    uint unused_6c;
+    float4 unused_70[4];
+    float unused_b0;
+    float2 level;       // 0xb4: from the scene's brightness to what bright colours are pressed together by
+    float unused_bc;
+    // Ours, words 48 to 51.
+    float share_far;    // share of this frame where its texel's middle is far from the pixel
+    float share_near;   // and where it is on it
+    float fall;         // how fast the one becomes the other, by the square of the distance in render pixels
+    float sharpen;      // how much of the difference to the texels around is added
+};
+
+constexpr sampler between(filter::linear, address::clamp_to_edge);
+
+// Pressed together so that one lamp does not outweigh its neighbours: below 1 / e in every channel, and so is
+// any mixture of such colours, which `widen` therefore gives back.
+static float3 squeeze(float3 c, float e) { return c / (1.0f + e * max(c.x, max(c.y, c.z))); }
+static float3 widen(float3 c, float e) { return c / max(1.0f - e * max(c.x, max(c.y, c.z)), 1e-4f); }
+
+// Three floats as 9-9-9-5, the way the title packs them.
+static uint pack(float3 c) {
+    c = clamp(c, float3(0.0f), float3(65408.0f));
+    float top = max(max(c.x, max(c.y, c.z)), as_type<float>(0x37800000u));
+    uint bias = (as_type<uint>(top) + 0x07804000u) & 0x7f800000u;
+    float add = as_type<float>(bias);
+    uint r = as_type<uint>(c.x + add) & 0x1ffu;
+    uint g = as_type<uint>(c.y + add) & 0x1ffu;
+    uint b = as_type<uint>(c.z + add) & 0x1ffu;
+    return r | g << 9 | b << 18 | ((bias << 4) + 0x10000000u);
+}
+
+kernel void own_upscale(texture2d<float, access::write> picture [[texture(0)]],
+                        texture2d<float, access::write> kept [[texture(1)]],
+                        texture2d<uint, access::write> kept_packed [[texture(2)]],
+                        texture2d<float, access::write> mask_four [[texture(3)]],
+                        texture2d<float, access::write> mask_two [[texture(4)]],
+                        texture2d<float> colour [[texture(5)]],
+                        texture2d<float> motion [[texture(6)]],
+                        depth2d<float> depth [[texture(7)]],
+                        texture2d<float> before [[texture(8)]],
+                        texture2d<float> scene [[texture(9)]],
+                        texture2d<float> now_four [[texture(10)]],
+                        texture2d<float> now_two [[texture(11)]],
+                        constant Up &c [[buffer(0)]],
+                        device const float *exposure [[buffer(1)]],
+                        device const float *exposure_before [[buffer(2)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    float2 uv = (float2(at) + 0.5f) * c.output_part;
+    // The pixel's place among this frame's texels, whose texture may be larger than the picture in it.
+    float2 place = clamp(uv * c.render - c.shake, float2(0.5f), c.render - 0.5f);
+    float2 whole = float2(float(colour.get_width()), float(colour.get_height()));
+    float e = c.level.x * scene.read(uint2(0, 0)).x + c.level.y;
+
+    float4 here = colour.sample(between, place / whole);
+    float3 now = squeeze(max(here.xyz, float3(0.0f)) * exposure[0], e);
+
+    // Five texels: the range this frame allows, and the motion of what is nearest (the depth is reversed).
+    int2 last = int2(c.render) - 1;
+    int2 middle = min(int2(place), last);
+    const int2 cross[5] = {int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+    float3 low = now;
+    float3 high = now;
+    float3 sum = float3(0.0f);
+    float nearest = -1.0f;
+    uint2 from = uint2(middle);
+    for (int i = 0; i < 5; i++) {
+        uint2 q = uint2(clamp(middle + cross[i], int2(0, 0), last));
+        float d = depth.read(q);
+        if (d > nearest) {
+            nearest = d;
+            from = q;
+        }
+        float3 texel = squeeze(max(colour.read(q).xyz, float3(0.0f)) * exposure[0], e);
+        low = min(low, texel);
+        high = max(high, texel);
+        sum += texel;
+    }
+    now = clamp(now + (now - sum * 0.2f) * c.sharpen, low, high);
+
+    // Where that was in the frame before; less than a hundredth of a pixel is no motion.
+    float2 moved = motion.read(from).xy;
+    if (max(abs(moved.x), abs(moved.y)) <= 0.01f) {
+        moved = float2(0.0f);
+    }
+    float2 was = uv + moved * c.render_part;
+    bool seen = was.x >= 0.0f && was.y >= 0.0f && was.x <= 1.0f && was.y <= 1.0f;
+    float3 result = now;
+    if (seen) {
+        float3 old = squeeze(max(before.sample(between, was).xyz, float3(0.0f)) * exposure_before[0], e);
+        float2 off = place - (float2(middle) + 0.5f);
+        float share = mix(c.share_far, c.share_near, exp2(-c.fall * dot(off, off)));
+        result = mix(clamp(old, low, high), now, share);
+    }
+    float3 shown = widen(result, e) * exposure[1];
+    picture.write(float4(shown, max(here.w, 0.0f) * exposure[0]), at);
+    // The title's own next upscale and its glow read the kept picture.
+    if (c.packed != 0) {
+        kept_packed.write(uint4(pack(shown)), at);
+    } else {
+        kept.write(float4(shown, 0.0f), at);
+    }
+    // The title smooths these two over time; ours shows them as they are in this frame.
+    float4 four = float4(0.0f);
+    float4 two = float4(0.0f);
+    if (c.masks != 0) {
+        four = now_four.sample(between, uv);
+        two = now_two.sample(between, uv);
+    }
+    mask_four.write(four, at);
+    mask_two.write(two, at);
+}

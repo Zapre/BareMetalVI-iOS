@@ -1089,7 +1089,7 @@ In a pass:
 | `draw <fragment>` or `draw <vertex> <fragment>` | one triangle over the whole target. Without a vertex function ours is used, which gives `float4 [[position]]` and `float2 [[user(uv)]]` |
 | `blend none`, `add`, `over`, `multiply` | how a draw goes onto its targets |
 | `before <hash> [<n>]`, `after <hash> [<n>]` | where it runs: at the n-th command of that program in the frame (the first without a number), in the order the queue runs them. The program may be one that is left out. `<hash>\|<hash>`: several, counted together |
-| `texture <index> read\|write <what>` | a texture of the function |
+| `texture <index> read\|write <what> [maybe]` | a texture of the function; `maybe`: where the title has none bound there, nothing is bound and the pass runs all the same, so the function must know by itself when to leave it alone |
 | `target <index> <what> [load\|any\|clear]` | a colour target of a draw; `any`: every pixel is drawn, so nothing is read |
 | `buffer <index> <hash> <place> [<bytes>]` | a title buffer to read, index 1 or more |
 | `number <at> <n>...`, `integer <at> <n>...` | constants from word `at` on |
@@ -1120,6 +1120,26 @@ What a function expects and the plan does not give, or gives of another kind, is
 
 - What the title does to the picture later still happens. A sky that is added to the lit picture needs 0 there from
   ours: write 0 where the depth is 0, unless the plan leaves the title's sky out too.
+
+## The upscale
+
+`tools/own-upscale` is a plan that puts one kernel of ours in the place of the title's last upscale
+(`CS_TAA2_Resolve`, programs `22f4971293b8fdcc` and `df11dcd012cd7382`). That program makes the picture at the
+output's size, so a smaller render size does not make it cheaper. Copy the folder beside the settings, name it with
+the switch, and compare with `on 0` and `on 1` while the title runs.
+
+- For each pixel it reads this frame once between texels and five texels around, five depths, one motion and the
+  picture kept of the frame before once: 13 reads for the title's 45. The kept picture is held in the range of the five
+  texels, and this frame counts for more where one of its texels lies on the pixel.
+- It writes what the title's program writes: the picture, the kept picture in the form the title's flag says (its glow
+  and its own next upscale read that), and the two masks. It does not write the title's lock mask, which only the title's
+  own upscale reads. The masks are those of this frame, not smoothed over time.
+- What the title does and ours does not: colours filtered over nine texels, the frame before filtered over five
+  reads, and the rules for hair, thin lines and fast motion. Edges in motion may shimmer more.
+- The last line of the plan has its four numbers: the share of this frame far from a texel and on one, how fast
+  the one becomes the other, and the sharpening.
+- With `BAREMETAL_SMOOTH` on, the depth and motion it needs are kept as behind the title's own program.
+- It has not run on a phone yet; `tests/upscale_shader.rs` in `baremetal-metal` runs the kernel's text on the CPU.
 
 ## Limits
 
