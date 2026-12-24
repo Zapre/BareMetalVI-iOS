@@ -65,10 +65,10 @@ struct Cells {
 impl Cells {
     fn new(source: Source, reads: Reads, mode: Mode) -> Self {
         take_notes();
-        let memory = vec![0u8; 4 << 20];
+        let memory = vec![0u8; 8 << 20];
         let low = (memory.as_ptr() as usize).next_multiple_of(BLOCK);
         let base = low + BLOCK;
-        let pool = PoolInfo { id: 1, base: low, len: 3 << 20, memory_entry: None };
+        let pool = PoolInfo { id: 1, base: low, len: 7 << 20, memory_entry: None };
         let pools = Arc::new(PoolTable::default());
         pools.pool_created(&pool);
         pools.mapped(pool.base, pool.len, &pool, 0);
@@ -332,6 +332,200 @@ impl Cells {
         for i in 0..submissions {
             self.picture += u64::from(i % 8 == 0);
             self.submit(&[]);
+        }
+    }
+}
+
+/// The window over the ground moved: the title copies all its tiles again in one submission, most of them
+/// from textures it viewed minutes and up to 130,000 submissions before (measured at the borders
+/// y = -4608 and x = -2048).
+struct Window {
+    c: Cells,
+    tiles: Vec<(usize, usize)>,
+}
+
+const TILES_IN_WINDOW: usize = 9;
+
+impl Window {
+    fn new(source: Source, name: &str) -> Self {
+        let c = Cells::new(source, Reads::of(name), Mode::On);
+        let step = c.info.size.next_multiple_of(BLOCK);
+        let tiles = (0..TILES_IN_WINDOW).map(|i| (placed_key((c.base + i * step) as u64, &[7 + i as u32; 14]), c.base + i * step)).collect();
+        let mut w = Self { c, tiles };
+        for i in 0..TILES_IN_WINDOW {
+            let (key, base) = w.tiles[i];
+            // SAFETY: the tiles lie in `_memory`, apart, which nothing else uses meanwhile.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0x20 + i as u8, w.c.info.size) };
+            note(base, w.c.info.size);
+            let info = TextureInfo { memory: base as *const u8, ..w.c.info.clone() };
+            w.c.t.placed_view(base as u64, key, w.c.pool.id, info, true);
+        }
+        w.c.rest(2);
+        w
+    }
+
+    /// What the copies of one submission read as it is encoded, one in 32 entries as the title has them.
+    fn copied(&mut self) -> Vec<Option<u8>> {
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&self.c.table), None);
+        l.set_compute_pipeline(&self.c.copy);
+        for (i, &(key, _)) in self.tiles.iter().enumerate() {
+            let mut srv = [0u32; 10];
+            (srv[0], srv[1], srv[5]) = (self.c.info.format, 4, 1);
+            crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, self.c.views[0].as_ptr() as u64);
+            // The title's own store.
+            self.c.records[2 + 4 * i] = self.c.views[0];
+            l.set_compute_root_table(0, &self.c.table, 2 + 4 * i);
+            l.dispatch(16, 16, 1).unwrap();
+        }
+        self.c.picture += 1;
+        self.c.submit(&[]);
+        self.c.submit(&[l]);
+        (0..TILES_IN_WINDOW).map(|i| self.c.encode(2 + 4 * i)).collect()
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        for &(key, _) in &self.tiles {
+            self.c.t.host.release_resource(key);
+            self.c.t.texture_released(key);
+            crate::descriptor::forget(key);
+        }
+    }
+}
+
+/// All nine have their bytes in that one submission, with work in flight, others waiting for their turn
+/// and the crowd of suspects; also those that share it with whole ones.
+#[test]
+fn a_window_that_moves_copies_all_its_tiles_whole() {
+    let _retained = retained::force(false);
+    let whole: Vec<_> = (0..TILES_IN_WINDOW as u8).map(|i| Some(0x20 + i)).collect();
+    for source in [SOURCES[0], SOURCES[1]] {
+        for (given_up, covered, stale) in [(false, false, true), (true, false, false), (false, true, false), (false, true, true)] {
+            let mut w = Window::new(source, "compute 947b28df8f05e62f");
+            if given_up {
+                w.c.t.set_texture_budget(1);
+                w.c.rest(RECHECK as usize + 1);
+                assert!(w.tiles.iter().all(|t| w.c.t.host.is_evicted(t.0)));
+                w.c.t.set_texture_budget(1 << 30);
+            }
+            if covered {
+                w.c.neighbour();
+                w.c.rest(200);
+                assert!(w.c.t.host.is_covered(w.tiles[0].0));
+            }
+            let mut whole = whole.clone();
+            if stale {
+                for (i, &(_, base)) in w.tiles.iter().enumerate() {
+                    // SAFETY: as in `new`. Nobody hears of it.
+                    unsafe { std::ptr::write_bytes(base as *mut u8, 0x40 + i as u8, w.c.info.size) };
+                    whole[i] = Some(0x40 + i as u8);
+                }
+            }
+            w.c.crowd();
+            w.c.t.host.backend.ahead.set(true);
+            w.c.t.host.backend.work.set(Some((5, 4)));
+            let what = format!("{} given up {given_up} covered {covered} stale {stale}", source.side);
+            assert_eq!(w.copied(), whole, "{what}");
+            // And once more, after a while, as at the next border.
+            w.c.rest(300);
+            assert_eq!(w.copied(), whole, "{what}, again");
+        }
+    }
+}
+
+/// The hole itself: without the copies being known, the tiles a later placement covers are empty in the
+/// window, those beside them whole, and that at every border again.
+#[test]
+fn without_that_the_covered_tiles_of_a_window_stay_empty() {
+    let _retained = retained::force(false);
+    let mut w = Window::new(SOURCES[0], "compute other");
+    w.c.neighbour();
+    w.c.rest(200);
+    let first = w.copied();
+    let covered: Vec<bool> = w.tiles.iter().map(|t| w.c.t.host.is_covered(t.0)).collect();
+    for (i, read) in first.iter().enumerate() {
+        assert_eq!(*read, (!covered[i]).then_some(0x20 + i as u8), "tile {i}");
+    }
+    assert!(covered.contains(&true) && covered.contains(&false), "{covered:?}");
+    w.c.rest(300);
+    assert_eq!(w.copied(), first);
+}
+
+// --- what the repair does beside its copy ---
+
+impl Cells {
+    fn neighbour_key(&self) -> usize {
+        placed_key((self.base - BLOCK) as u64, &[9; 14])
+    }
+
+    fn uploads(&self) -> u64 {
+        self.t.textures.get(&self.key).map_or(0, |t| t.uploads)
+    }
+}
+
+/// A tile made again for its copy does not take the place of the streamed texture that covers it.
+#[test]
+fn the_texture_over_a_tile_stays_when_the_tile_is_copied() {
+    let _retained = retained::force(false);
+    let mut c = Cells::new(SOURCES[0], Reads::of("compute 947b28df8f05e62f"), Mode::On);
+    c.fill(0x22, Fill::Read);
+    c.view();
+    c.rest(1);
+    c.neighbour();
+    let by = c.neighbour_key();
+    c.rest(100);
+    let of = |c: &Cells| c.t.textures.get(&by).map(|t| (t.serial, t.uploads));
+    let before = of(&c);
+    assert!(before.is_some() && c.t.host.is_covered(c.key));
+    for i in 0..10 {
+        assert_eq!(c.copied(2 + i, true), Some(0x22), "copy {i}");
+        assert!(c.t.host.texture_at(by).is_some() && !c.t.host.is_covered(by), "copy {i}");
+        assert_eq!(of(&c), before, "copy {i}");
+        c.rest(100);
+    }
+}
+
+/// The title copies 18 tiles of 128 x 128 in every picture of a loading (measured): one that is whole
+/// costs no upload and no texture for that.
+#[test]
+fn a_tile_copied_in_every_picture() {
+    let _retained = retained::force(false);
+    let small = Source { side: 64, bytes: 4, format: 28 };
+    for name in ["compute other", "compute 947b28df8f05e62f"] {
+        let mut c = Cells::new(small, Reads::of(name), Mode::On);
+        c.fill(0x22, Fill::Read);
+        c.view();
+        c.rest(4);
+        let (first, serial) = (c.uploads(), c.t.textures[&c.key].serial);
+        for i in 0..100 {
+            assert_eq!(c.copied(2 + i % 8, true), Some(0x22));
+        }
+        assert_eq!((c.uploads(), c.t.textures[&c.key].serial), (first, serial), "{name}");
+    }
+}
+
+/// The list waits for a fence while other submissions go, and its tile is covered meanwhile.
+#[test]
+fn a_tile_whose_copy_is_held_back() {
+    let _retained = retained::force(false);
+    let tile = Reads::of("compute 947b28df8f05e62f");
+    for between in [1usize, 4, 16, 40] {
+        for cover in [false, true] {
+            let mut c = Cells::new(SOURCES[0], tile, Mode::On);
+            c.fill(0x22, Fill::Read);
+            c.view();
+            c.rest(20);
+            let l = c.stored_copy(2);
+            c.picture += 1;
+            c.submit(&[]);
+            c.submit(&[l]);
+            if cover {
+                c.neighbour();
+            }
+            c.rest(between);
+            assert_eq!(c.encode(2), Some(0x22), "held for {between} submissions, covered meanwhile {cover}");
         }
     }
 }
