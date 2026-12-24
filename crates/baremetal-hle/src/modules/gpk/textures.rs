@@ -1,9 +1,10 @@
 //! Texture levels a phone pack does not store, rebuilt (the port of gta6-port `tools/ttsynth`, which Larp's reader
-//! uses): a dropped top level is magnified from level 1 in the console's tiled layout ([`synth_top`]), a single-level
+//! uses): dropped levels are magnified from the one below in the console's tiled layout ([`rebuild`]), a single-level
 //! texture from its half-resolution copy ([`expand_half`]); [`unpack_stream`] decodes a level-1 stream (zlib or
 //! BCPack). Block-domain work for BC1/3/4/5, decode + mode-6 encode for BC7.
 
 use baremetal_formats::texture::{Dimension, Layout, Swizzle, Texture, TextureDesc};
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Tex {
@@ -54,19 +55,45 @@ pub fn layout(t: &Tex) -> Result<Layout, String> {
     Ok(plane.layout)
 }
 
-/// Writes mip 0 of every array slice of `buf` (the whole texture, `layout.size` bytes, mip 1 present).
-pub fn synth_top(t: &Tex, buf: &mut [u8]) -> Result<(), String> {
-    let (bc, bs) = bc_of(t.format).ok_or("not a BC format")?;
+/// Fills the levels of `run` (the whole texture, `layout.size` bytes) that are not in it: from the finest level that
+/// lies in the `kept` byte ranges whole, level by level up to the one byte `end - 1` lies in. The bytes behind that
+/// level are cut off: they hold nothing. Level 1 is taken for whole when no level is.
+pub fn rebuild(t: &Tex, run: &mut Vec<u8>, kept: &mut [Range<usize>], end: usize) -> Result<(), String> {
     let l = layout(t)?;
-    if l.mips.len() < 2 || l.mips[1].tail.is_some() || (buf.len() as u64) < l.size {
-        return Err("no mip 1 outside the tail, or short buffer".into());
+    let slices = t.depth.max(1) as usize;
+    if l.mips.len() < 2 || (run.len() as u64) < l.size {
+        return Err("no level below the top, or short buffer".into());
     }
-    let (w0, h0) = (l.mips[0].width as usize, l.mips[0].height as usize);
-    let (w1, h1) = (l.mips[1].width as usize, l.mips[1].height as usize);
+    // A level reaches to the next one behind it; those of the tail share its block.
+    let slice = l.slice_size;
+    let last = |m: usize| l.mips.iter().map(|n| n.offset).filter(|&o| o > l.mips[m].offset).min().unwrap_or(slice);
+    kept.sort_by_key(|r| r.start);
+    let whole = |m: usize| {
+        (0..slices as u64).all(|s| {
+            let (from, to) = ((s * slice + l.mips[m].offset) as usize, (s * slice + last(m)) as usize);
+            kept.iter().fold(from, |have, r| if r.start <= have { have.max(r.end) } else { have }) >= to
+        })
+    };
+    let finest = (1..l.mips.len()).find(|&m| whole(m)).unwrap_or(1);
+    let wanted = if slices > 1 { 0 } else { (0..finest).rev().find(|&m| last(m) >= end as u64).unwrap_or(0) };
+    for m in (wanted..finest).rev() {
+        magnify(t, &l, run, m)?;
+    }
+    if wanted > 0 {
+        run.truncate(last(wanted) as usize);
+    }
+    Ok(())
+}
+
+/// Writes mip `m` of every array slice of `buf` from the mip below it.
+fn magnify(t: &Tex, l: &Layout, buf: &mut [u8], m: usize) -> Result<(), String> {
+    let (bc, bs) = bc_of(t.format).ok_or("not a BC format")?;
+    let (w0, h0) = (l.mips[m].width as usize, l.mips[m].height as usize);
+    let (w1, h1) = (l.mips[m + 1].width as usize, l.mips[m + 1].height as usize);
     let mut src = vec![0u8; w1 * h1 * bs];
     let mut dst = vec![0u8; w0 * h0 * bs];
     for slice in 0..t.depth.max(1) {
-        l.detile(buf, 1, slice, &mut src, w1 * bs, 0).map_err(|e| format!("detile {e:?}"))?;
+        l.detile(buf, m as u32 + 1, slice, &mut src, w1 * bs, 0).map_err(|e| format!("detile {e:?}"))?;
         for y in 0..h0 {
             for x in 0..w0 {
                 let (sx, sy) = ((x / 2).min(w1 - 1), (y / 2).min(h1 - 1));
@@ -75,7 +102,7 @@ pub fn synth_top(t: &Tex, buf: &mut [u8]) -> Result<(), String> {
                 upsample(bc, s, (x & 1) as u32 * 2, (y & 1) as u32 * 2, d);
             }
         }
-        l.tile(buf, 0, slice, &dst, w0 * bs, 0).map_err(|e| format!("tile {e:?}"))?;
+        l.tile(buf, m as u32, slice, &dst, w0 * bs, 0).map_err(|e| format!("tile {e:?}"))?;
     }
     Ok(())
 }
@@ -123,27 +150,33 @@ fn bc4(s: &[u8], d: &mut [u8], src: impl Fn(u32) -> u32) {
     d[2..8].copy_from_slice(&out.to_le_bytes()[..6]);
 }
 
-/// BC7: the source block's texels, magnified, as one mode 6 block.
+/// BC7: the source block's texels, magnified, as one mode 6 block: four colours, each over 2x2 texels.
 fn bc7(s: &[u8], d: &mut [u8], src: impl Fn(u32) -> u32) {
     let mut px = [0u8; 64];
     bcdec_rs::bc7(s, &mut px, 16);
-    let mut c = [[0u8; 4]; 16];
-    for i in 0..16u32 {
+    let mut c = [[0u8; 4]; 4];
+    for (c, i) in c.iter_mut().zip([0, 2, 8, 10]) {
         let k = src(i) as usize * 4;
-        c[i as usize].copy_from_slice(&px[k..k + 4]);
+        c.copy_from_slice(&px[k..k + 4]);
     }
-    encode_mode6(&c, d);
+    encode(&c, |i| i / 8 * 2 + i % 4 / 2, d);
 }
 
 const W4: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// A mode 6 block for 16 RGBA texels: endpoints the two texels furthest apart, each quantised to
 /// 7 bits plus a p bit, indices the nearest interpolant.
+#[cfg(test)]
 pub fn encode_mode6(c: &[[u8; 4]; 16], d: &mut [u8]) {
+    encode(c, |i| i, d);
+}
+
+/// The same for texels that are each one (`of`) of the colours `c`, of which the first is texel 0's.
+fn encode<const N: usize>(c: &[[u8; 4]; N], of: impl Fn(usize) -> usize, d: &mut [u8]) {
     let dist = |a: &[u8; 4], b: &[u8; 4]| (0..4).map(|k| (a[k] as i32 - b[k] as i32).pow(2)).sum::<i32>();
     let (mut ia, mut ib, mut best) = (0, 0, -1);
-    for i in 0..16 {
-        for j in i + 1..16 {
+    for i in 0..N {
+        for j in i + 1..N {
             let v = dist(&c[i], &c[j]);
             if v > best {
                 (ia, ib, best) = (i, j, v);
@@ -171,11 +204,12 @@ pub fn encode_mode6(c: &[[u8; 4]; 16], d: &mut [u8]) {
     let (mut q1, mut p1) = quant(&c[ib]);
     let full = |q: &[u8; 4], p: u8| q.map(|v| ((v << 1) | p) as i32);
     let pick = |e0: &[i32; 4], e1: &[i32; 4]| {
-        let mut idx = [0u8; 16];
+        let mut idx = [0u8; N];
+        let steps = W4.map(|w| [0, 1, 2, 3].map(|ch| (e0[ch] * (64 - w) + e1[ch] * w + 32) >> 6));
         for (i, t) in c.iter().enumerate() {
             let mut b = (0u8, i32::MAX);
-            for (k, w) in W4.iter().enumerate() {
-                let err = (0..4).map(|ch| (((e0[ch] * (64 - w) + e1[ch] * w + 32) >> 6) - t[ch] as i32).pow(2)).sum::<i32>();
+            for (k, step) in steps.iter().enumerate() {
+                let err = (0..4).map(|ch| (step[ch] - t[ch] as i32).pow(2)).sum::<i32>();
                 if err < b.1 {
                     b = (k as u8, err);
                 }
@@ -205,8 +239,8 @@ pub fn encode_mode6(c: &[[u8; 4]; 16], d: &mut [u8]) {
     }
     put(p0 as u128, 1);
     put(p1 as u128, 1);
-    for (i, v) in idx.iter().enumerate() {
-        put(*v as u128, if i == 0 { 3 } else { 4 });
+    for i in 0..16 {
+        put(idx[of(i)] as u128, if i == 0 { 3 } else { 4 });
     }
     d[..16].copy_from_slice(&bits.to_le_bytes());
 }
@@ -259,7 +293,7 @@ mod tests {
 
 /// Level 0 of slice 0 rebuilt from a half-resolution copy of it (the phone pack's store for textures that have
 /// no level 1 to rebuild from, docs/STORAGE.md): `half` is linear BC blocks, ceil(w0/2) x ceil(h0/2) blocks of
-/// the level's block width w0 and height h0, magnified 2x in the block domain exactly as [`synth_top`] does
+/// the level's block width w0 and height h0, magnified 2x in the block domain exactly as [`rebuild`] does
 /// and tiled into level 0 of `buf` (the texture's decoded run).
 pub fn expand_half(t: &Tex, half: &[u8], buf: &mut [u8]) -> Result<(), String> {
     let (bc, bs) = bc_of(t.format).ok_or("not a BC format")?;

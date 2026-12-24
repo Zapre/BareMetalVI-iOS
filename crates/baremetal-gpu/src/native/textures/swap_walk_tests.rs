@@ -155,7 +155,7 @@ impl Rig {
         let key = placed_key(address, &[width; 14]);
         let info = TextureInfo {
             dimension: Dimension::Tex2d,
-            format: if kind == Kind::Table { 28 } else { 98 },
+            format: if kind == Kind::Table { 28 } else { 99 },
             width,
             height,
             depth_or_layers: 1,

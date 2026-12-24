@@ -171,7 +171,7 @@ impl World {
     fn info(&self, i: usize) -> TextureInfo {
         TextureInfo {
             dimension: Dimension::Tex2d,
-            format: 98,
+            format: 99,
             width: self.side,
             height: self.side,
             depth_or_layers: 1,

@@ -15,6 +15,7 @@ impl Job {
     /// faults in new pages) and detiles it unless it is what the host texture holds. `None` when
     /// the allocator refused the room to read or detile it: nothing was read ([`refused`]).
     pub(super) fn read(&self, tiled: &mut Vec<u8>) -> Option<Ready> {
+        archive::compare(self);
         if let Some(own) = &self.own {
             return self.read_own(own, tiled);
         }

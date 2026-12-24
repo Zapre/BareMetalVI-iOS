@@ -47,7 +47,8 @@ pub(super) mod kept;
 pub(super) mod marks;
 pub(super) mod patience;
 mod retained;
-pub use retained::levels_are_left_out;
+pub use retained::{Shown, levels_are_left_out};
+pub mod archive;
 mod staging;
 mod subresource;
 
@@ -386,6 +387,7 @@ impl TextureInfo {
             self.dimension == Dimension::Tex3d,
             self.layout.mips.len(),
             self.width.max(self.height),
+            self.format,
         )
     }
 
@@ -435,7 +437,8 @@ const DROP_SECOND_MIP_MIN_SIDE: u32 = 4096;
 /// (about 94% of each of those). Sampling with implicit LOD then uses the next level kept, blurrier
 /// up close. Shortcut, not console behaviour: explicit-LOD samples come out that many levels
 /// blurrier and integer texel loads address the smaller texture; render targets, UAV and 3D
-/// textures are never touched.
+/// textures are never touched. `3` (only as `3,retained`): what `2` leaves off, and of a bump or mask
+/// map ([`data_map`]) every level above [`shrink::TAIL_SIDE`] texels.
 pub fn drop_top_mip_levels() -> usize {
     #[cfg(test)]
     if DROP_TOP_MIP_FORCED.with(std::cell::Cell::get) {
@@ -460,12 +463,24 @@ pub(super) fn force_drop_top_mip() -> impl Drop {
     Guard
 }
 
-/// Levels to leave off a sampled-only 2D texture, given the setting (0 to 2): one when it is
+/// Whether a texture of this DXGI format holds bumps, gloss or masks and no colour: linear BC1, BC3 and
+/// BC7, and BC4 and BC5. The title's colour textures are the sRGB ones. A typeless BC1, BC3 or BC7
+/// does not say what it is and keeps its levels; whole numbers (the ground's material maps), HDR and
+/// uncompressed textures are none.
+fn data_map(format: u32) -> bool {
+    matches!(format, 71 | 77 | 79..=84 | 98)
+}
+
+/// Levels to leave off a sampled-only 2D texture, given the setting (0 to 3): one when it is
 /// large and has a level below its top, two when the setting allows it and it is very large with
-/// two levels below its top. A texture always keeps at least one level.
-fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usize, largest_side: u32) -> usize {
+/// two levels below its top, and with 3 as many of a [`data_map`] as bring it to
+/// [`shrink::TAIL_SIDE`]. A texture always keeps at least one level.
+fn dropped_levels(setting: usize, written_by_gpu: bool, volume: bool, mips: usize, largest_side: u32, format: u32) -> usize {
     if setting == 0 || written_by_gpu || volume {
         return 0;
+    }
+    if setting >= 3 && data_map(format) {
+        return shrink::tail_levels(mips, largest_side);
     }
     if setting >= 2 && mips >= 3 && largest_side >= DROP_SECOND_MIP_MIN_SIDE {
         2

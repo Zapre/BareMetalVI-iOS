@@ -8,24 +8,39 @@ fn parse(value: Option<&str>) -> (usize, bool) {
         Some("2") => (2, false),
         Some("1,retained") => (1, true),
         Some("2,retained") => (2, true),
+        Some("3,retained") => (3, true),
         _ => (0, false),
     }
 }
 
-static LEFT_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Call before the title starts, if its archives do not hold the levels that `2,retained` never shows: from then on
-/// `BAREMETAL_TEXTURE_DROP_TOP_MIP` cannot ask for them (they would show whatever memory holds).
-pub fn levels_are_left_out() {
-    LEFT_OUT.store(true, std::sync::atomic::Ordering::Release);
+/// The levels archives still hold, by the value that shows no others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// `2,retained`
+    Large = 2,
+    /// `3,retained`
+    DataMapsSmall = 3,
 }
 
-/// What `asked` comes to when the archives lack those levels: at least two dropped, and never read.
-fn possible(asked: (usize, bool), left_out: bool) -> (usize, bool) {
-    if left_out { (2, true) } else { asked }
+static LEFT_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Call before the title starts, if its archives do not hold the levels that `held` never shows: from then on
+/// `BAREMETAL_TEXTURE_DROP_TOP_MIP` cannot ask for them (they would show whatever memory holds).
+pub fn levels_are_left_out(held: Shown) {
+    LEFT_OUT.fetch_max(held as usize, std::sync::atomic::Ordering::Release);
+}
+
+/// What `asked` comes to when the archives lack the levels that `left_out` never shows (0: they have all): no less
+/// than that dropped, and never read.
+fn possible(asked: (usize, bool), left_out: usize) -> (usize, bool) {
+    if left_out == 0 { asked } else { (asked.0.max(left_out), true) }
 }
 
 pub(super) fn setting() -> (usize, bool) {
+    #[cfg(test)]
+    if let Some(setting) = TEST_SETTING.get() {
+        return setting;
+    }
     static VALUE: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
         let asked = parse(
@@ -37,7 +52,7 @@ pub(super) fn setting() -> (usize, bool) {
         let left_out = LEFT_OUT.load(std::sync::atomic::Ordering::Acquire);
         let is = possible(asked, left_out);
         if is != asked {
-            tracing::warn!(?asked, "textures: the archives lack the levels that were asked for: BAREMETAL_TEXTURE_DROP_TOP_MIP is 2,retained");
+            tracing::warn!(?asked, "textures: the archives lack the levels that were asked for: BAREMETAL_TEXTURE_DROP_TOP_MIP is {},retained", is.0);
         }
         is
     })
@@ -46,6 +61,19 @@ pub(super) fn setting() -> (usize, bool) {
 #[cfg(test)]
 thread_local! {
     static TEST_RETAINED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SETTING: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_TEXTURE_DROP_TOP_MIP=<value>` for this thread until the guard goes.
+#[cfg(test)]
+pub(super) fn force_value(value: &str) -> impl Drop {
+    struct Guard(Option<(usize, bool)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SETTING.set(self.0);
+        }
+    }
+    Guard(TEST_SETTING.replace(Some(parse(Some(value)))))
 }
 
 /// Reads limited to the kept levels, or not, for this thread until the guard goes.

@@ -2,35 +2,35 @@ use super::{dropped_levels, host_mip_range};
 
 #[test]
 fn only_large_sampled_2d_textures_with_a_lower_level_lose_their_top() {
-    assert_eq!(dropped_levels(1, false, false, 11, 2048), 1);
-    assert_eq!(dropped_levels(1, false, false, 2, 1024), 1);
+    assert_eq!(dropped_levels(1, false, false, 11, 2048, 71), 1);
+    assert_eq!(dropped_levels(1, false, false, 2, 1024, 71), 1);
     assert_eq!(
-        dropped_levels(0, false, false, 11, 2048),
+        dropped_levels(0, false, false, 11, 2048, 71),
         0,
         "off unless asked for"
     );
     assert_eq!(
-        dropped_levels(1, true, false, 11, 2048),
+        dropped_levels(1, true, false, 11, 2048, 71),
         0,
         "render targets and UAVs keep it"
     );
     assert_eq!(
-        dropped_levels(1, false, true, 11, 2048),
+        dropped_levels(1, false, true, 11, 2048, 71),
         0,
         "3D textures keep it"
     );
     assert_eq!(
-        dropped_levels(1, false, false, 1, 4096),
+        dropped_levels(1, false, false, 1, 4096, 71),
         0,
         "no lower level to fall back on"
     );
     assert_eq!(
-        dropped_levels(1, false, false, 10, 1023),
+        dropped_levels(1, false, false, 10, 1023, 71),
         0,
         "small textures keep it"
     );
     assert_eq!(
-        dropped_levels(1, false, false, 13, 8192),
+        dropped_levels(1, false, false, 13, 8192, 71),
         1,
         "setting 1 never drops two"
     );
@@ -38,25 +38,25 @@ fn only_large_sampled_2d_textures_with_a_lower_level_lose_their_top() {
 
 #[test]
 fn setting_two_drops_a_second_level_only_from_very_large_textures() {
-    assert_eq!(dropped_levels(2, false, false, 13, 4096), 2);
-    assert_eq!(dropped_levels(2, false, false, 13, 8192), 2);
+    assert_eq!(dropped_levels(2, false, false, 13, 4096, 71), 2);
+    assert_eq!(dropped_levels(2, false, false, 13, 8192, 71), 2);
     assert_eq!(
-        dropped_levels(2, false, false, 12, 2048),
+        dropped_levels(2, false, false, 12, 2048, 71),
         1,
         "large, not very large: one"
     );
     assert_eq!(
-        dropped_levels(2, false, false, 2, 4096),
+        dropped_levels(2, false, false, 2, 4096, 71),
         1,
         "keeps at least one level"
     );
     assert_eq!(
-        dropped_levels(2, false, false, 3, 4096),
+        dropped_levels(2, false, false, 3, 4096, 71),
         2,
         "two levels below the top: both may go"
     );
     assert_eq!(
-        dropped_levels(2, true, false, 13, 4096),
+        dropped_levels(2, true, false, 13, 4096, 71),
         0,
         "GPU-written textures keep everything"
     );

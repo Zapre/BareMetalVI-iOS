@@ -23,7 +23,8 @@
 //!
 //! Flags: 1 LOSSY (the stored decode is not the original's: entropy-reduced texture blocks, zeroed BVH blobs),
 //! 2 PRDX (stored reordered per field, undone here), 4 the builder did not check that libdeflate 12 rebuilds the
-//! original stream (only matters to plain reads of the stream), 8 REPLACED.
+//! original stream (only matters to plain reads of the stream), 8 REPLACED, 16 UNPACKED (the stream is a BCPack one in
+//! the original; the row holds its decoded bytes).
 //!
 //! The title's reads arrive in three shapes:
 //! - a DirectStorage zlib request (offset, compressed size -> decoded bytes): [`Pack::zlib_request`];
@@ -100,6 +101,11 @@ pub(crate) use held::offline;
 mod views;
 #[path = "gpk/unshown.rs"]
 mod unshown;
+#[path = "gpk/formats.rs"]
+mod formats;
+#[cfg(test)]
+#[allow(unused_imports)] // (tools/gpk-check takes this file without the rest of the crate)
+pub(crate) use formats::tests::index as texture_index;
 #[path = "gpk/wait.rs"]
 pub mod wait;
 #[path = "gpk/xz.rs"]
@@ -236,6 +242,7 @@ pub const LOSSY: u8 = 1;
 pub const PRDX: u8 = 2;
 pub const UNVERIFIED: u8 = 4;
 pub const REPLACED: u8 = 8;
+pub const UNPACKED: u8 = 16;
 
 /// One row of the entry table.
 #[derive(Clone, Copy, Debug)]
@@ -267,7 +274,8 @@ pub struct Texture {
     /// The texture's decoded run: first 4 KB page and page count.
     pub base: u32,
     pub run_pages: u32,
-    /// Level 1 streams: (original offset, decoded page, decoded size, record codec: 8 zlib, 1-7 BCPack).
+    /// The streams dropped levels are rebuilt from, mostly level 1's: (original offset, decoded page, decoded size,
+    /// record codec: 8 zlib, 1-7 BCPack).
     pub level1: Vec<(u64, u32, u32, u8)>,
     /// A single-level texture: its half-resolution copy (stored offset, stored size, decoded size), xz.
     pub half: Option<(u64, u32, u32)>,
@@ -1294,6 +1302,8 @@ pub struct Pack<S: Source> {
     clips: clips::Clips,
     /// Streams that are answered without being read ([`unshown`]).
     unshown: unshown::Streams,
+    /// What the archive's own index says of its streams, once asked ([`Pack::texture_stream`]).
+    formats: formats::Formats,
 }
 
 /// Backing stays alive until the caller copies the bytes into its own destination.
@@ -1580,7 +1590,7 @@ impl<S: Source> Pack<S> {
             });
             dropped.shrink_to_fit();
         }
-        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), pages_kept: pages_kept(), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default(), unshown: unshown::Streams::default() })
+        Ok(Pack { src, shared: shared::Shared::default(), id: next_pack_id(), version, original_size, table_at: et, count: n, firsts, pages: Mutex::new(Vec::new()), pages_kept: pages_kept(), blocks, tex_at: tt, tex2, tex_rows, dropped, whole, deflater: None, more: None, clips: clips::Clips::default(), unshown: unshown::Streams::default(), formats: formats::Formats::default() })
     }
 
     /// Page `p` of the entry table (rows `p * PAGE_ROWS..`), from the pages kept or from the pack.
@@ -1858,7 +1868,7 @@ impl<S: Source> Pack<S> {
     ) -> Result<Option<Decoded>, Error> {
         match e.codec {
             DROPPED => self.decode_entry(e),
-            XZ | BLOCK | ZSTD if zlib && e.osz == source_size => {
+            XZ | BLOCK | ZSTD if zlib == (e.flags & UNPACKED == 0) && e.osz == source_size => {
                 if e.dsz as usize > capacity { return bad("zlib destination too small"); }
                 self.decode_entry(e)
             }
@@ -1909,11 +1919,12 @@ impl<S: Source> Pack<S> {
         inflate_into(&src, out)
     }
 
-    /// A DirectStorage BCPack request (`codec` 1-7: the BC format): a dropped level is rebuilt, anything else is
-    /// read plain and unpacked.
+    /// A DirectStorage BCPack request (`codec` 1-7: the BC format): a dropped level is rebuilt, a stream stored
+    /// UNPACKED is only decoded, anything else is read plain and unpacked.
     pub fn bcpack_request(&self, offset: u64, source_size: u32, codec: u8, out: &mut [u8]) -> Result<usize, Error> {
         let d = match self.find(offset)? {
             Some((_, e)) if e.codec == DROPPED => self.rebuilt(offset, e)?,
+            Some((_, e)) if e.flags & UNPACKED != 0 && e.osz == source_size => self.stored(e)?,
             _ => {
                 let mut src = vec![0u8; source_size as usize];
                 self.read_plain(offset, &mut src)?;
@@ -1925,22 +1936,24 @@ impl<S: Source> Pack<S> {
         Ok(n)
     }
 
-    /// A dropped stream: its part of the texture's run, the top level rebuilt from level 1 or the half copy.
+    /// A dropped stream: its part of the texture's run, its level rebuilt from the finest one the pack has or the half
+    /// copy.
     fn rebuilt(&self, offset: u64, e: Entry) -> Result<Vec<u8>, Error> {
         let Ok(i) = self.dropped.binary_search_by_key(&offset, |d| d.0) else { return bad(format!("dropped stream at {offset:#x} is not in the texture table")) };
         let (_, k, page) = self.dropped[i];
         if page == u32::MAX {
             return bad("dropped stream before its run");
         }
-        let run = self.run(k as usize)?;
         let at = page as usize * 4096;
+        let run = self.run(k as usize, at + e.dsz as usize)?;
         run.get(at..at + e.dsz as usize).map(<[u8]>::to_vec).ok_or_else(|| Error::Format("dropped stream outside its run".into()))
     }
 
-    /// Texture `k`'s decoded run with its top level rebuilt (kept: a level is several streams).
-    fn run(&self, k: usize) -> Result<Arc<Vec<u8>>, Error> {
+    /// Texture `k`'s decoded run with its levels rebuilt up to the one byte `end` lies in (kept: a level is several
+    /// streams). It ends there: finer levels lie behind.
+    fn run(&self, k: usize, end: usize) -> Result<Arc<Vec<u8>>, Error> {
         let key = Key { pack: self.id, kind: Kind::Run, a: k as u64, b: 0 };
-        if let Some(r) = cached(key) {
+        if let Some(r) = cached(key).filter(|r| r.len() >= end) {
             return Ok(r);
         }
         let t = &self.texture(k)?;
@@ -1953,9 +1966,10 @@ impl<S: Source> Pack<S> {
             let half = self.unpack(at, len, dlen)?;
             textures::expand_half(&tex, &half, &mut run).map_err(Error::Format)?;
         } else {
+            let mut kept = Vec::new();
             for &(off, page, dsize, codec) in &t.level1 {
                 let Some((_, e)) = self.find(off)? else { return bad("level 1 stream is not an entry") };
-                let d = if (1..=7).contains(&codec) {
+                let d = if (1..=7).contains(&codec) && e.flags & UNPACKED == 0 {
                     // a BCPack stream, kept as the title's file has it
                     let raw = match e.codec {
                         RAW => self.read(e.at, e.len as usize)?,
@@ -1974,8 +1988,9 @@ impl<S: Source> Pack<S> {
                 };
                 let at = (page.checked_sub(t.base).ok_or_else(|| Error::Format("level 1 before its run".into()))?) as usize * 4096;
                 run.get_mut(at..at + d.len()).ok_or_else(|| Error::Format("level 1 outside the run".into()))?.copy_from_slice(&d);
+                kept.push(at..at + d.len());
             }
-            textures::synth_top(&tex, &mut run).map_err(Error::Format)?;
+            textures::rebuild(&tex, &mut run, &mut kept, end).map_err(Error::Format)?;
         }
         let run = Arc::new(run);
         keep(key, &run);
@@ -1988,7 +2003,7 @@ impl<S: Source> Pack<S> {
         if let Some(z) = cached(key) {
             return Ok(z);
         }
-        if e.flags & LOSSY != 0 {
+        if e.flags & (LOSSY | UNPACKED) != 0 {
             return Err(Error::NoOriginal { offset: e.orig });
         }
         let Some(deflate) = &self.deflater else { return Err(Error::NeedsDeflater { offset: e.orig }) };
@@ -2356,20 +2371,31 @@ fn marker_missing(pack: &std::ffi::OsStr) {
 /// nothing, so with such packs the host must not show them, whatever the settings say. The same goes for the streams
 /// that are left unread by a list ([`unshown`]).
 pub fn levels_left_out(dir: &std::path::Path) -> u64 {
-    fn below(dir: &std::path::Path, deep: u32) -> u64 {
+    marked(dir, "\"n never shown\"") + unshown::total(dir)
+}
+
+/// The same for the levels of bump and mask maps above 256 texels (`"n data maps small"`): the host shows none of them
+/// with `BAREMETAL_TEXTURE_DROP_TOP_MIP=3,retained`. A request for one is answered with the level below, blown up.
+pub fn data_maps_left_out(dir: &std::path::Path) -> u64 {
+    marked(dir, "\"n data maps small\"")
+}
+
+/// The sum of a number of the markers below `dir`.
+fn marked(dir: &std::path::Path, key: &str) -> u64 {
+    fn below(dir: &std::path::Path, key: &str, deep: u32) -> u64 {
         let Ok(files) = std::fs::read_dir(dir) else { return 0 };
         files.flatten().map(|f| {
             let path = f.path();
             match f.file_type() {
-                Ok(t) if t.is_dir() && deep > 0 => below(&path, deep - 1),
+                Ok(t) if t.is_dir() && deep > 0 => below(&path, key, deep - 1),
                 Ok(t) if t.is_file() && path.to_string_lossy().ends_with(".gpk.done") => {
-                    std::fs::read(&path).ok().and_then(|m| marker_number(&m, "\"n never shown\"")).unwrap_or(0)
+                    std::fs::read(&path).ok().and_then(|m| marker_number(&m, key)).unwrap_or(0)
                 }
                 _ => 0,
             }
         }).sum()
     }
-    below(dir, 8) + unshown::total(dir)
+    below(dir, key, 8)
 }
 
 /// The number a marker has for `key` (with its quotes).
@@ -2416,6 +2442,9 @@ mod tests {
     mod payload_tests {
         include!("gpk/payload_tests.rs");
     }
+    mod level_tests {
+        include!("gpk/level_tests.rs");
+    }
 
     #[test]
     fn levels_left_out_are_counted_from_the_markers() {
@@ -2428,7 +2457,9 @@ mod tests {
         put("data/ttdb/a.ttpf.gpk.done", r#"{"original": 9, "n never shown": 5090, "n zstd": 3515}"#);
         put("data/ttdb/b.ttpf.gpk.done", r#"{"n never shown": 2}"#);
         put("data/ttdb/c.ttpf.gpk.done.prior-1", r#"{"n never shown": 100}"#);
-        assert_eq!(levels_left_out(&dir), 5092);
+        assert_eq!((levels_left_out(&dir), data_maps_left_out(&dir)), (5092, 0));
+        put("data/ttdb/d.ttpf.gpk.done", r#"{"n never shown": 1, "n data maps small": 7}"#);
+        assert_eq!((levels_left_out(&dir), data_maps_left_out(&dir)), (5093, 7));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(levels_left_out(&dir), 0);
     }
