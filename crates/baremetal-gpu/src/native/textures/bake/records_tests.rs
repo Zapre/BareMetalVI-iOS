@@ -86,8 +86,14 @@ fn page_writer() -> Binding {
 
 /// The title places a texture of [`SIDE`] texels a side at `at` and writes the record of its view into entry `entry`.
 fn layer(d: &mut Draw, entry: usize, at: usize) -> usize {
+    layer_of(d, entry, at, 1)
+}
+
+/// The same with `mips` levels.
+pub(in crate::native::textures::bake) fn layer_of(d: &mut Draw, entry: usize, at: usize, mips: u32) -> usize {
     let address = d.s.address(at) as u64;
-    let words = [3, 0, 0, 0, SIDE, 0, SIDE, 1 | 1 << 16, 28, 1, 0, 0x100 | Swizzle::LINEAR.0, 0, 0];
+    let swizzle = if mips > 1 { Swizzle::SW_64KB_S } else { Swizzle::LINEAR };
+    let words = [3, 0, 0, 0, SIDE, 0, SIDE, 1 | mips << 16, 28, 1, 0, 0x100 | swizzle.0, 0, 0];
     let key = placed_key(address, &words);
     d.s.t.placed_view(address, key, 1, crate::resource::placed_info(address, &words).unwrap(), true);
     let mut view = [0; 16];
@@ -110,16 +116,20 @@ pub(in crate::native::textures::bake) fn write_number(d: &mut Draw, material: us
 pub(in crate::native::textures::bake) fn page() -> (Draw, usize) {
     let mut d = Draw::new();
     let key = layer(&mut d, MASK, LAYER_AT);
-    // The view of the table: records of 128 bytes.
+    table_view(&mut d);
+    write_number(&mut d, MATERIAL, MASK);
+    (d, key)
+}
+
+/// The program of `d` reads the table through a view with records of 128 bytes.
+pub(in crate::native::textures::bake) fn table_view(d: &mut Draw) {
     let address = d.s.address(TABLE_AT) as u64;
     let (mut words, mut view) = ([0; 14], [0; 16]);
     words[0] = 1;
     (view[1], view[6], view[7]) = (1, MATERIALS as u32, RECORD as u32);
     (view[10], view[11]) = (address as u32, (address >> 32) as u32);
     crate::descriptor::record(d.s.records[2].as_ptr() as u64, View::Placed(false, words, view));
-    write_number(&mut d, MATERIAL, MASK);
     d.b.ps = Some(Rc::new(page_writer()));
-    (d, key)
 }
 
 /// The analysis finds the three textures of a record whichever of its numbers a pixel uses, and loses none.

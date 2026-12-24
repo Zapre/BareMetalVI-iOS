@@ -210,6 +210,12 @@ pub(super) struct Memo {
 }
 
 impl Memo {
+    /// Every material and record is named again when it is met.
+    pub(super) fn forget(&mut self) {
+        self.named.clear();
+        self.records.clear();
+    }
+
     #[cfg(any(test, target_vendor = "apple"))]
     /// The textures of the table the last draw picked from, with their records, if it was the first of this submission.
     pub(super) fn layers(&self) -> &[(usize, u32)] {

@@ -24,6 +24,8 @@ use super::super::list::{Cmd, NativeHeap, Root};
 use super::{NativeList, Title, watch};
 use crate::descriptor::{View, view_records};
 use baremetal_backend::resources::{HeapKind, PresentBackend};
+use baremetal_core::fast_hash::HashMap as FastMap;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -58,6 +60,34 @@ impl Reads {
         } else {
             Reads::Often
         }
+    }
+}
+
+/// Pictures in a row after which a pipeline's work counts as done anew in every picture. The painter of
+/// the ground's pages runs in nine of ten while the camera moves.
+const OFTEN: u16 = 256;
+/// How far that is counted, and what a picture without the work takes away: now and then a submission
+/// falls into the next picture's time.
+const COUNTED: u16 = 2 * OFTEN;
+const MISSED: u64 = 64;
+
+/// In how many pictures a pipeline ran lately.
+#[derive(Clone, Debug, Default)]
+pub struct Runs {
+    last: Cell<u64>,
+    row: Cell<u16>,
+}
+
+impl Runs {
+    /// The pipeline runs in picture `picture` (from 1 on): whether the result of its work is taken to be kept.
+    pub(in crate::native) fn keeps(&self, picture: u64) -> bool {
+        let last = self.last.replace(picture);
+        if last != picture {
+            let missed = if last == 0 { 0 } else { picture.saturating_sub(last + 1) };
+            let less = missed.saturating_mul(MISSED).min(u64::from(COUNTED)) as u16;
+            self.row.set(self.row.get().saturating_sub(less).saturating_add(1).min(COUNTED));
+        }
+        self.row.get() < OFTEN
     }
 }
 
@@ -114,21 +144,40 @@ struct Copied<B: PresentBackend + DescriptorBackend> {
 pub(in crate::native) struct Once<B: PresentBackend + DescriptorBackend> {
     /// The submission being made has such dispatches.
     named: bool,
-    /// Their sources, and the sync they are read for.
-    sources: Vec<(usize, u64)>,
+    /// The sources of work whose result is kept, and the sync they are read for.
+    sources: FastMap<usize, u64>,
     copied: Vec<Copied<B>>,
+    /// The gate for all such work, whichever program it has.
+    #[cfg(any(test, target_vendor = "apple"))]
+    pub(super) keeps: super::keeps::Keeps<B>,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for Once<B> {
     fn default() -> Self {
-        Self { named: false, sources: Vec::new(), copied: Vec::new() }
+        Self {
+            named: false,
+            sources: FastMap::default(),
+            copied: Vec::new(),
+            #[cfg(any(test, target_vendor = "apple"))]
+            keeps: Default::default(),
+        }
     }
 }
 
 impl<B: PresentBackend + DescriptorBackend> Once<B> {
     /// Whether texture `key` is read once by the submission sync `serial` is for.
     pub(super) fn reads(&self, key: usize, serial: u64) -> bool {
-        self.sources.iter().any(|&(k, at)| k == key && serial >= at && serial < at + NAMED)
+        self.sources.get(&key).is_some_and(|&at| serial >= at && serial < at + NAMED)
+    }
+
+    /// Texture `key` is read by the submission of sync `stamp` whatever would have it wait.
+    pub(super) fn read_out_of_turn(&mut self, key: usize, stamp: u64) {
+        self.sources.insert(key, stamp);
+    }
+
+    /// Those of syncs long before `stamp` are done with.
+    pub(super) fn forget_before(&mut self, stamp: u64) {
+        self.sources.retain(|_, at| stamp < *at + NAMED);
     }
 }
 
@@ -160,7 +209,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             return;
         }
         let stamp = self.sync_serial.saturating_add(1);
-        self.once.sources.retain(|&(_, at)| stamp < at + NAMED);
+        self.once.forget_before(stamp);
         // Bytes that arrive late are read as soon as they are heard of.
         for i in 0..self.once.copied.len() {
             let source = self.once.copied[i].source;
@@ -180,10 +229,10 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.make_for_heap_read(key, placed);
             let owner = self.owner_of(key);
             let owner = self.sharing_object(owner).unwrap_or(owner);
-            if self.once.sources.contains(&(owner, stamp)) {
+            if self.once.sources.get(&owner) == Some(&stamp) {
                 continue;
             }
-            self.once.sources.push((owner, stamp));
+            self.once.read_out_of_turn(owner, stamp);
             let last = self.heap_read.insert(owner, stamp);
             self.heap_read.insert(key, stamp);
             self.named_firsts += u64::from(last.is_none());
@@ -224,7 +273,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// The next sync asks for all the levels the pages of texture `key` hold; with `read` nothing puts
     /// that off, and they are read whatever was heard of them.
-    fn make_whole(&mut self, key: usize, read: bool) {
+    pub(super) fn make_whole(&mut self, key: usize, read: bool) {
         let Some(t) = self.textures.get(&key) else { return };
         if t.kept_from_memory() || t.info.render_target() {
             return;
@@ -353,4 +402,4 @@ fn same_place(a: &Held, b: &Held) -> bool {
 
 #[cfg(test)]
 #[path = "once_tests.rs"]
-mod tests;
+pub(super) mod tests;

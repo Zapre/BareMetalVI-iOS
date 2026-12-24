@@ -1335,6 +1335,62 @@ pub(super) fn once_tables_for_lists(t: &MetalTitle, lists: &glue::Lists) -> Vec<
     tables
 }
 
+/// Makes what the work of `lists` names whose result is kept whole and up to date (`textures/keeps.rs`).
+pub(super) fn keep_work_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
+    let Some(mut work) = t.kept_work() else { return };
+    let title: &MetalTitle = t;
+    lists.each(|l| {
+        l.done.iter().for_each(|(seg_list, _)| work.visit_list(title, seg_list));
+        work.visit_list(title, &l.list);
+        visit_kept_cmds(title, l, &mut work);
+    });
+    t.keep_work(work);
+}
+
+/// The draws and dispatches among `l`'s fast commands whose result is kept.
+fn visit_kept_cmds(t: &MetalTitle, l: &MetalList, work: &mut super::textures::keeps::KeptWork<Metal>) {
+    let fast = &l.fast;
+    let picture = work.picture;
+    // Asked once for each pipeline of the list, not for each command.
+    let compute: Vec<bool> = fast.compute_pipes.iter().map(|p| p.get(t).binding.as_ref().is_some_and(|b| b.runs.keeps(picture))).collect();
+    let render: Vec<bool> = fast.render_pipes.iter().map(|(_, b)| b.as_ref().is_some_and(|b| b.get(t).runs.keeps(picture))).collect();
+    if !compute.contains(&true) && !render.contains(&true) {
+        return;
+    }
+    for (_, _, cmd) in &fast.cmds {
+        let (b, roots, heap, indirect, dispatch) = match cmd {
+            FastCmd::Draw { pipe, roots, heaps, targets, indirect, .. } if render[*pipe as usize] => {
+                if l.sets.get(t, *targets).is_some_and(|set| set.depth.is_some()) {
+                    continue;
+                }
+                let Some(b) = &fast.render_pipes[*pipe as usize].1 else { continue };
+                (&**b.get(t), *roots, heaps.0, *indirect, false)
+            }
+            FastCmd::Dispatch { pso, roots, heaps, indirect, .. } if compute[*pso as usize] => {
+                let Some(b) = &fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                (b, *roots, heaps.0, *indirect, true)
+            }
+            _ => continue,
+        };
+        let heap = heap.map(|h| fast.heaps[h as usize].get(t));
+        work.visit(t, b, heap, fast_roots(t, fast, roots), indirect, dispatch);
+    }
+}
+
+/// The root parameters `roots` of a fast command.
+fn fast_roots<'a>(t: &'a MetalTitle, fast: &'a FastState<Metal>, roots: Span) -> impl Iterator<Item = (usize, super::textures::bake::RootRef<'a, Metal>)> + Clone {
+    use super::textures::bake::RootRef;
+    fast.root_entries[roots.range()].iter().enumerate().filter_map(move |(slot, entry)| {
+        let root = match *entry {
+            FastRootEntry::None => return None,
+            FastRootEntry::View(a) => RootRef::View(a),
+            FastRootEntry::Table(heap, at) => RootRef::Table(fast.heaps[heap as usize].get(t), at),
+            FastRootEntry::Constants(words) => RootRef::Constants(&fast.root_words[words.range()]),
+        };
+        Some((slot, root))
+    })
+}
+
 /// The heap-reading draws and dispatches among `l`'s fast commands.
 fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>) {
     use super::textures::bake::{RootRef, is_scanned};
@@ -1355,15 +1411,7 @@ fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::ba
             continue;
         }
         let heap = fast.heaps[*heap as usize].get(t);
-        let roots = fast.root_entries[roots.range()].iter().enumerate().filter_map(|(slot, entry)| {
-            let root = match *entry {
-                FastRootEntry::None => return None,
-                FastRootEntry::View(a) => RootRef::View(a),
-                FastRootEntry::Table(heap, at) => RootRef::Table(fast.heaps[heap as usize].get(t), at),
-                FastRootEntry::Constants(words) => RootRef::Constants(&fast.root_words[words.range()]),
-            };
-            Some((slot, root))
-        });
+        let roots = fast_roots(t, fast, roots);
         if dispatch {
             scan.visit_dispatch(t, b, heap, roots, *indirect);
         } else {

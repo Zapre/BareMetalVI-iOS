@@ -1060,6 +1060,13 @@ single-layer 1D views still record full mip-0 clears. Rectangle and subresource 
 
 For Macs whose unified memory cannot hold the title's texture set (#8: 16 GB, out of GPU memory at the world load). Off by default. A sampled-only 2D or array texture whose larger side is at least 1024 texels, with a level below its top, is made on the host without that level: half the width and height, one level fewer, about 75% of its memory saved. With `=2`, one whose larger side is at least 4096 texels and that has two levels below its top loses both: a quarter of the width and height, about 94% saved. A texture always keeps at least one level. `detile` skips the top level (title level `m` becomes host level `m - 1`) and `host_mip_range` maps each view's levels onto the host texture. Render targets, UAV and 3D textures are left as they are. Not console behaviour: implicit-LOD sampling uses the next level (a little blurrier up close), explicit-LOD samples come out one level blurrier, and integer loads and `GetDimensions` see the smaller texture. It complements #301 (a byte budget on how many copies are kept) by making each large copy smaller. Details in [metal-backend.md](metal-backend.md); tests `drop_top_mip_tests` and `a_texture_made_without_its_top_level_gets_the_lower_levels`.
 
+#### Work whose result the title keeps (`BAREMETAL_KEPT_WORK`)
+
+A dispatch, or a draw without a depth target, whose pipeline does not run in every picture finds every texture it names whole
+and up to date: `textures/keeps.rs`, called after the scans and before the sync of its submission. See
+[the switch](switches/BAREMETAL_KEPT_WORK.md). The tile copies below are such work too; their list is left for making a copy
+again whose source came late, which needs to know what their constants say.
+
 #### Textures the title reads once (`BAREMETAL_TILE_COPIES`)
 
 The title keeps maps of the ground around the player (its height, the shape of the shore) as windows of tiles. When a streamed tile is loaded, one dispatch a level copies it into its window with texel loads, and it is not copied again while it stays there. A host copy that is coarser than the title's, small, or behind its memory at that moment reads as zeros or as another tile, and that stays in the window: with a shore map of zeros the water lies just under the ground, for the picture and for what floats on it. These programs are known by their hashes (`textures/once.rs`). Before their submission's sync the texture they read is named, given every level its pages hold, read from title memory whatever was heard of it, and shown without a turn (`BAREMETAL_TEXTURE_SWAP_WAIT`).

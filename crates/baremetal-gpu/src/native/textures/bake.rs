@@ -52,6 +52,8 @@ mod ground;
 mod words;
 #[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod kept_tests;
 
 /// Maximum bytes of a constant buffer scanned for candidate indices.
 pub(in crate::native) const CBV_BYTES: usize = 4096;
@@ -2402,7 +2404,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     /// The scan's result, both kinds of work, to cache and [`Self::absorb`] later.
-    fn take_found(&mut self) -> HeapFound<B> {
+    pub(super) fn take_found(&mut self) -> HeapFound<B> {
         let mut out = Vec::new();
         for (part, work) in [(&mut self.draws, Work::Draws), (&mut self.dispatches, Work::Dispatches)] {
             for (heap_start, (heap, indices, name, n)) in part.by_heap.drain() {
@@ -2421,6 +2423,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             }
         }
         out
+    }
+
+    /// The next scan names the textures of far index words though the last ones did ([`words::Memo`]).
+    pub(super) fn name_all_again(&mut self) {
+        self.far_words.forget();
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
