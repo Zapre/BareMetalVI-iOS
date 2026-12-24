@@ -271,12 +271,15 @@ const FATES: [Fate; 4] = [Fate::ViewedFirst(Fill::Read), Fate::ViewedFirst(Fill:
 #[test]
 fn a_tile_copy_reads_its_source_whatever_became_of_it() {
     let _retained = retained::force(false);
+    // By their names, so that `BAREMETAL_TILE_COPIES=0` shows the fault here.
+    let tile = Reads::of("compute 947b28df8f05e62f");
+    let fallback = Reads::of("compute 8a4336adc37735ab");
     let mut wrong = Vec::new();
     for source in SOURCES {
         for fate in FATES {
-            for (reads, stored, between) in [(Reads::Tile, false, 1), (Reads::Tile, true, 1), (Reads::Tile, true, 100), (Reads::Fallback, true, 1), (Reads::Fallback, true, 100)] {
+            for (reads, stored, between) in [(tile, false, 1), (tile, true, 1), (tile, true, 100), (fallback, true, 1), (fallback, true, 100)] {
                 // The map of the whole world is filled by storage reads, which are heard; it is not read again unasked.
-                if reads == Reads::Fallback && fate == Fate::ViewedFirst(Fill::Stores) {
+                if reads == fallback && fate == Fate::ViewedFirst(Fill::Stores) {
                     continue;
                 }
                 let read = run(source, reads, Mode::On, fate, stored, between);
