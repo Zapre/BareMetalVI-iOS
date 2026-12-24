@@ -59,12 +59,13 @@ pub fn report(cache: Option<&Path>, most: usize) -> String {
             let _ = writeln!(out, "library cache {}: no manifest", dir.display());
         }
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(names) = crate::disk::library_names(dir) else {
         let _ = writeln!(out, "  the folder cannot be read");
         return out;
     };
-    let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-    names.sort();
+    if let Some(pack) = crate::packed_cache::PackedCache::in_dir(dir) {
+        let _ = writeln!(out, "  a packed file of {} libraries, which are not tried here", pack.entries());
+    }
     // (loaded, refused) by converter stage.
     let mut by_stage: std::collections::BTreeMap<u32, (usize, usize)> = Default::default();
     let mut refusals: std::collections::BTreeMap<String, usize> = Default::default();

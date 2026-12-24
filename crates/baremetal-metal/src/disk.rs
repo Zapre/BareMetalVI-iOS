@@ -366,6 +366,32 @@ fn is_library_name(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The converted libraries that lie in `dir` as single files, by name, in order. Whoever looks through the folder
+/// takes these and no other name: [`read`] takes a file whole before it looks at its first bytes, and the packed file
+/// beside them has 3.5 GB (3.3 GiB of the app's memory at the first launch of every build on a phone).
+pub fn library_names(dir: &Path) -> std::io::Result<Vec<String>> {
+    let names = std::fs::read_dir(dir)?.flatten().filter_map(|e| e.file_name().into_string().ok());
+    let mut names: Vec<String> = names.filter(|n| is_library_name(n)).collect();
+    names.sort();
+    Ok(names)
+}
+
+#[cfg(test)]
+#[test]
+fn a_look_through_the_folder_takes_libraries_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let [one, two] = ["0a".repeat(32), "ff".repeat(32)];
+    let archive = "pipelines-0a1b2c3d-1-2-3.metalarchive";
+    let pending = format!("{}.pending-{}", crate::packed_cache::NAME, "0".repeat(32));
+    for name in [&two, &one, crate::packed_cache::NAME, &pending, archive, "PREBUILT", "crash-0a", &one[1..]] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    std::fs::create_dir(dir.join("missing")).unwrap();
+    assert_eq!(library_names(dir).unwrap(), [one, two]);
+    assert!(library_names(&dir.join("nowhere")).is_err());
+}
+
 /// Deletes converted library files in `dir` beyond the [`KEEP_LIBRARIES`] used most recently,
 /// keeping any modified within [`IN_USE`] so another running slot is never disturbed. Pipeline
 /// archives and crash markers are left alone.
