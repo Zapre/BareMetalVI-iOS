@@ -3025,6 +3025,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             unmapped: Default::default(),
             waiting: Default::default(),
+            emptied: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -4569,6 +4570,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if self.is_covered(resource) {
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
+                        heap.emptied.borrow_mut().set(index);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
                         heap.mirrored.borrow_mut().insert(index, stamp);
@@ -5437,7 +5439,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// A heap entry's dword of the view-stride table ([`super::descriptors::stride_word`]).
-    fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
+    pub(super) fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
         view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
     }
 
@@ -6469,6 +6471,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             unmapped: Default::default(),
             waiting: Default::default(),
+            emptied: Default::default(),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

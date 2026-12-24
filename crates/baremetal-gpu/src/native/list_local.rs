@@ -1337,7 +1337,7 @@ pub(super) fn once_tables_for_lists(t: &MetalTitle, lists: &glue::Lists) -> Vec<
 
 /// The heap-reading draws and dispatches among `l`'s fast commands.
 fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::bake::HeapDrawScan<Metal>) {
-    use super::textures::bake::{RootRef, is_heap_draw};
+    use super::textures::bake::{RootRef, is_scanned};
     let fast = &l.fast;
     for (_, _, cmd) in &fast.cmds {
         let (b, roots, heap, indirect, dispatch) = match cmd {
@@ -1351,7 +1351,7 @@ fn visit_fast_cmds(t: &MetalTitle, l: &MetalList, scan: &mut super::textures::ba
             }
             _ => continue,
         };
-        if !is_heap_draw(b) {
+        if !is_scanned(b) {
             continue;
         }
         let heap = fast.heaps[*heap as usize].get(t);
@@ -1378,7 +1378,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
-    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
+    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_scanned, scan_fast_mode};
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
     if let Some(ahead) = submit_ahead::take_draws(t, lists.len())
@@ -1453,7 +1453,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                     }
                     _ => continue,
                 };
-                if !is_heap_draw(b) {
+                if !is_scanned(b) {
                     continue;
                 }
                 let heap = l.fast.heaps[*h_slot as usize].get(t);
@@ -1514,7 +1514,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                             }
                             _ => continue,
                         };
-                        if !is_heap_draw(b) {
+                        if !is_scanned(b) {
                             continue;
                         }
                         let heap = l.fast.heaps[*h_slot as usize].get(t);

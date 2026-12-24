@@ -4310,7 +4310,9 @@ fn make_host_pipe(
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
+                let made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash));
+                super::textures::bake::black::made_with(&made, pixel.map(|p| &*p.hash));
+                made
             }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);

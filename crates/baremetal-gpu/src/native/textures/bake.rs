@@ -43,7 +43,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod black;
+#[cfg(any(test, target_vendor = "apple"))]
 mod cloth;
+mod emptied;
+#[cfg(any(test, target_vendor = "apple"))]
+mod ground;
+mod words;
 #[cfg(test)]
 mod scan_tests;
 
@@ -219,6 +225,13 @@ pub(crate) struct Sources {
 /// `None` because the fragment shader has zero user-data dwords and no root views).
 pub(crate) fn is_heap_draw(b: &Binding) -> bool {
     b.bake_meta().is_heap_draw
+}
+
+/// Whether the scan before a submission looks at work with `b` at all: such as indexes the heap, or
+/// whose tables are looked at for emptied textures.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn is_scanned(b: &Binding) -> bool {
+    is_heap_draw(b) || emptied::reads(b)
 }
 
 fn is_root_cbv(b: &Binding, slot: usize) -> bool {
@@ -1479,6 +1492,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     guest_buf_cache: GuestBufCache,
     /// `BakeScanFastBufs` counted here and flushed on reuse, not once per buffer.
     fast_bufs: u64,
+    /// Scratch and memo of the index words that lie further away ([`words`]).
+    far_words: words::Memo,
     seen_dep_records: HashSet<(u64, usize, usize)>,
     seen_dep_words: HashSet<u64>,
     found: Vec<TableSource>,
@@ -1536,6 +1551,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             record_buf_cache_epoch: crate::resource::object_epoch(),
             guest_buf_cache: HashMap::default(),
             fast_bufs: 0,
+            far_words: words::Memo::default(),
             seen_dep_records: HashSet::default(),
             seen_dep_words: HashSet::default(),
             found: Vec::new(),
@@ -1578,6 +1594,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.flush_counts();
         self.seen_dep_records.clear();
         self.seen_dep_words.clear();
+        self.far_words.new_scan();
         self.found.clear();
         self.draws.clear_reuse();
         self.dispatches.clear_reuse();
@@ -1602,6 +1619,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.vvie_records.clear();
         self.seen_dep_records.clear();
         self.seen_dep_words.clear();
+        self.far_words.new_scan();
         self.found.clear();
         self.draws.clear_reuse();
         self.dispatches.clear_reuse();
@@ -1651,7 +1669,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     ) where
         B: 'a,
     {
-        if !is_heap_draw(b) {
+        // Entries of its tables whose texture was emptied as covered, and which it reads.
+        let mut emptied = emptied::Found::default();
+        if !self.probe_only {
+            emptied::read_by(&title.host, b, heap, roots.clone(), &mut emptied);
+        }
+        if !is_heap_draw(b) && emptied.is_empty() {
             return;
         }
         if self.since.is_none() {
@@ -1669,6 +1692,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             record_buf_cache,
             guest_buf_cache,
             fast_bufs,
+            far_words,
             seen_dep_records,
             seen_dep_words,
             found,
@@ -1710,6 +1734,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         } else {
             seen_bits_by_heap.entry(heap_start).or_default()
         };
+        for index in emptied {
+            if fast {
+                push_bit_index(index, &mut entry.1, seen_bits, count);
+            } else if seen_indices.insert((heap_start, index)) {
+                entry.1.push(index);
+            }
+        }
+        if !is_heap_draw(b) {
+            return;
+        }
         let trace = heap_draw_trace_spec().is_some_and(|(hashes, _)| {
             hashes.iter().any(|h| b.name.contains(h)) && crate::frame::current().is_multiple_of(17)
         });
@@ -1851,6 +1885,29 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         }
                     }
                 }
+            }
+        }
+        if prepare && words::on() {
+            let once = fast && !probe_only && deps.is_none();
+            words::name(&title.host, memory, b, heap, roots.clone(), far_words, (title.sync_serial, once), |read| {
+                let Some(d) = deps.as_mut() else { return };
+                match read {
+                    words::Read::Record(table, entry, record) if seen_dep_records.insert((table.start, entry, entry + 1)) => {
+                        d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record))));
+                    }
+                    words::Read::Word(address, word) if seen_dep_words.insert(address) => d.words.push((address, word)),
+                    _ => {}
+                }
+            }, |index| {
+                if fast {
+                    push_bit_index(index, &mut entry.1, seen_bits, count);
+                } else if index < count && seen_indices.insert((heap_start, index)) {
+                    entry.1.push(index);
+                }
+            });
+            #[cfg(any(test, target_vendor = "apple"))]
+            if ground::on() {
+                title.ground_before(memory, heap, far_words.layers());
             }
         }
         let hash_mode = deps.as_ref().map_or(HeldHashMode::Legacy, |d| d.hash_mode);
@@ -2443,6 +2500,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
                 indices.sort_unstable();
                 self.ensure_heap_draw_sources(&heap, &indices, &pipeline, draws, work);
+                for index in scan.far_words.take_layers(heap_start) {
+                    if let Some((key, _)) = self.host.entry_texture(&heap, index) {
+                        let owner = self.owner_of(key);
+                        self.marks.composed(self.sharing_object(owner).unwrap_or(owner), self.sync_serial);
+                    }
+                }
             }
         }
         self.restore_bake_scan_scratch(scan);
@@ -2631,6 +2694,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scanned += 1;
             let (found, fp, bufs, deps) =
                 self.fresh_found(&mut sub, list, hash_mode);
+            scan.far_words.add_layers(&mut sub.far_words);
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
         }
@@ -3903,10 +3967,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
 static SCAN_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether the lists that ran are kept for the traces that read them: that of heap draws, and that
-/// of cloth, which runs alone too ([`heap_draw_trace_spec`] says what the first changes beside).
+/// Whether the lists that ran are kept for the traces that read them: that of heap draws, and those
+/// of cloth, of black surfaces and of the ground's layers, which run alone too ([`heap_draw_trace_spec`] says what the first
+/// changes beside).
 pub(crate) fn tracing_heap_draws() -> bool {
-    heap_draw_trace_spec().is_some() || cloth::on()
+    heap_draw_trace_spec().is_some() || cloth::on() || black::on() || ground::on()
 }
 
 pub(in crate::native) fn heap_draw_trace_spec() -> Option<&'static (Vec<String>, bool)> {

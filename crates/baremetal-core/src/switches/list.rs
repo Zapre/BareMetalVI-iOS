@@ -319,6 +319,8 @@ super::switches! {
         "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
     BAKE_SCAN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17)";
+    EMPTIED_TABLES: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, shows again textures emptied as covered whose table entries a shader reads; 0 leaves them black", requires BAKE_SOURCES;
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
         "Metal encoders skip root-argument bytes, vertex buffers, index-type words and resource uses an encoder already holds";
     ENTRY_CACHE: String = "off", Gpu, Experimental, Value,
@@ -674,6 +676,8 @@ super::switches! {
         "1: writes, mappings and placements the host hears of say which textures are read again, before work names them";
     TEXTURE_PATIENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone";
+    TEXTURE_RECORDS: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, prepares the textures of a table's records a pixel picks from (layers of the ground); 0 does not", requires TEXTURE_WORDS;
     TEXTURE_REFUSED_WAIT: Int = "512", Gpu, Experimental, Value,
         "Submissions a texture that lost pages waits at most between reads that are refused (with TEXTURE_MARKS); 0: none";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
@@ -686,6 +690,8 @@ super::switches! {
         "A texture made without its finest mips gets them once work names it, not when the title maps them (loading)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_WORDS: Bool = "on", Gpu, Experimental, UnlessZero,
+        "Before draws, prepares textures named through a chain of buffers (skin, clothes, layered things); 0 leaves them black", requires TABLE_TEXTURE_INDICES;
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -698,6 +704,8 @@ super::switches! {
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
+    TRACE_BLACK: String = "off", Gpu, Diagnostic, Value,
+        "1 or <us a picture>[,<names file>]: names the material textures that can only be black or wrong, and why";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,
         "Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure", requires BVH_BUILDER;
     TRACE_CLOTH: List = "unset", Gpu, Diagnostic, Value,
@@ -734,6 +742,8 @@ super::switches! {
         "Logs each DXGI format the title uses that the native host does not map, once, with use counts";
     TRACE_FREED: Bool = "off", Gpu, Diagnostic, SetNotZero,
         "Logs host and GPU uses of title memory that the title's allocator has freed";
+    TRACE_GROUND: Bool = "off", Gpu, Diagnostic, SetNotZero,
+        "Names layers of the ground that were missing or old when its pages were composed, before and after the scan";
     TRACE_HEAP_DRAWS: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of shader hashes, plus all, +all or 1 for a 15-frame scan summary; logs bindless heap state";
     TRACE_HEAP_SET: Int = "unset", Gpu, Diagnostic, Value,
