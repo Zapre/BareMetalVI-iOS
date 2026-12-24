@@ -135,3 +135,56 @@ fn a_texture_that_came_back_is_not_emptied_and_made_again_by_turns() {
         HERE.set(None);
     }
 }
+
+/// The same the whole way of a submission, with the town's way of checking a table: as far as its shaders declare it
+/// (`table_reach.rs`), and once a submission, in which two draws bind it. A texture that comes back, and new contents of
+/// one that is shown, are in the entry the draws read, with the gate for kept work (`keeps.rs`) and without.
+#[test]
+fn what_comes_back_or_changes_is_shown_by_a_table_checked_as_declared() {
+    use crate::native::table_reach::{FORCED, Mode, declared};
+    use crate::native::textures::marks;
+    use crate::native::typed_entries::TypedEntries;
+    use baremetal_backend::resources::DrawCall;
+    for mode in [Mode::Floor, Mode::Declared, Mode::Check] {
+        for keeps in [false, true] {
+            HERE.set(Some(true));
+            FORCED.set(Some(mode));
+            let (mut d, [table, _]) = tabled(false);
+            let mut reads = TypedEntries::default();
+            assert!(reads.add(0, 0) && reads.add(1, TABLE as u32));
+            d.b.table_reads = Some(reads);
+            assert_eq!([0, 1].map(|slot| declared(Some(&d.b), slot)), [Some(1), Some(4)], "less than the 16 of before");
+            d.s.t.once.keeps.on = keeps;
+            let whole = |d: &mut Draw| {
+                let list = || {
+                    let list = d.lists("mesh", DrawCall::Mesh { groups: [1, 1, 1] }).pop().unwrap().pop().unwrap();
+                    (Rc::try_unwrap(list).unwrap_or_else(|_| panic!("nobody else has it")), Vec::new())
+                };
+                let lists: Vec<(crate::native::list::NativeList<_>, _)> = vec![list(), list()];
+                // `Title::submit` has the scan on the phone and the Mac only.
+                d.s.t.keep_heap_draw_sources_in(lists.iter().map(|(l, _)| l), FastMode::On);
+                d.s.t.submit(0x10, lists);
+            };
+            let what = format!("{mode:?}, the gate is {keeps}");
+            whole(&mut d);
+            assert_eq!(d.s.texel(TABLE), 0x11, "{what}");
+            cover(&mut d, TABLE, table, TABLE_AT);
+            whole(&mut d);
+            assert_eq!(d.s.texel(TABLE), 0x11, "back: {what}");
+            let shown = d.s.shown(TABLE);
+            for _ in 0..20 {
+                whole(&mut d);
+                assert_eq!(d.s.shown(TABLE), shown, "stays: {what}");
+            }
+            for value in [0x44, 0x55] {
+                d.s.memory[TABLE_AT..][..32 * 32 * 4].fill(value);
+                marks::note(d.s.address(TABLE_AT), 32 * 32 * 4);
+                whole(&mut d);
+                assert_eq!(d.s.texel(TABLE), value, "new contents: {what}");
+                assert_eq!(Some(d.s.shown(TABLE)), d.s.t.host.texture_at(table).map(|t| *t), "the entry has the copy that is kept: {what}");
+            }
+            FORCED.set(None);
+            HERE.set(None);
+        }
+    }
+}

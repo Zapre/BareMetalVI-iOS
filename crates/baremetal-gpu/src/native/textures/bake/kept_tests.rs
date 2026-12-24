@@ -9,7 +9,7 @@ use super::*;
 use crate::native::host::mirror_tests::Recording;
 use crate::native::list::NativeList;
 use crate::native::textures::keeps::Counts;
-use crate::native::textures::{retained, watch};
+use crate::native::textures::{marks, retained, watch};
 use baremetal_backend::resources::DrawCall;
 use std::time::Instant;
 
@@ -190,6 +190,38 @@ fn in_flight(p: &mut Page) {
     for &key in &p.keys {
         if let Some(t) = t.textures.get_mut(&key) {
             t.last_named_epoch = 7;
+        }
+    }
+}
+
+/// A layer that three rules name in one submission: the records of a table (`words.rs`), an entry of the draw's own table
+/// (`emptied.rs`) and the gate. It is made once and read once, and nothing is done again while nothing changes.
+#[test]
+fn a_layer_three_rules_name_is_made_and_read_once() {
+    let mut p = page_of(&[40]);
+    ready(&mut p, true);
+    let key = p.keys[0];
+    let entry = StageHeapElem::Table { slot: 1, offset: ENTRIES[0] as u32, writes: false };
+    p.d.b.ps_heap_access.as_mut().unwrap().bounded.push(entry);
+    p.d.b.table_entries = vec![(0, 1), (1, 8)];
+    p.d.s.t.host.backend.work.set(None);
+    cover(&mut p.d, ENTRIES[0], key, LAYERS[0]);
+    in_flight(&mut p);
+    let copy = |p: &Page| p.d.s.t.textures.get(&key).map(|t| (t.serial, t.uploads));
+    paint(&mut p.d);
+    assert_eq!((p.d.s.texel(ENTRIES[0]), p.d.s.t.uploads_of(key)), (0x11, 1), "made again");
+    for value in [None, Some(0x44)] {
+        if let Some(value) = value {
+            p.d.s.memory[LAYERS[0]..][..LAYER].fill(value);
+            marks::note(p.d.s.address(LAYERS[0]), LAYER);
+            let uploads = p.d.s.t.uploads_of(key);
+            paint(&mut p.d);
+            assert_eq!((p.d.s.texel(ENTRIES[0]), p.d.s.t.uploads_of(key)), (value, uploads + 1), "read once, before the page");
+        }
+        let was = copy(&p);
+        for i in 0..40 {
+            paint(&mut p.d);
+            assert_eq!(copy(&p), was, "submission {i} after {value:?}");
         }
     }
 }

@@ -554,8 +554,10 @@ impl Ground {
 /// in the map would stay.
 #[test]
 fn a_tile_whose_bytes_come_late_does_not_wait_behind_the_grounds_layers() {
-    for first in [false, true] {
+    // Also with the gate for all kept work, which has a share of its own to read (`keeps.rs`).
+    for (first, gate) in [(false, false), (true, false), (true, true)] {
         let mut s = Scene::new(TILE_COPY, false, true);
+        s.t.once.keeps.on = gate;
         for _ in 0..4 {
             s.rest();
         }
@@ -585,7 +587,35 @@ fn a_tile_whose_bytes_come_late_does_not_wait_behind_the_grounds_layers() {
         for (key, _) in ground.layers {
             s.t.texture_released(key);
         }
-        assert!(again.is_some_and(|n| n < 8), "layers first {first}: copied again after {again:?} submissions");
+        assert!(again.is_some_and(|n| n < 8), "layers first {first}, gate {gate}: copied again after {again:?} submissions");
         assert_eq!(s.texel(), 0x44);
+    }
+}
+
+/// The layers of the ground's pages have used up what the gate for kept work reads for a picture. A tile the host
+/// knows is read all the same before its copy, and has its finest level; that of a program nobody listed waits.
+#[test]
+fn a_tile_does_not_go_without_when_the_gate_has_read_its_share() {
+    for (program, there) in [("compute other", false), (TILE_COPY, true)] {
+        for coarse in [false, true] {
+            crate::frame::FOR_TEST.set(Some(1));
+            let mut s = Scene::new(program, coarse, true);
+            s.t.once.keeps.on = true;
+            s.rest();
+            s.t.once.keeps.left = 0;
+            let size = s.info.size;
+            if coarse {
+                s.map_all();
+            } else {
+                super::super::watch(|w| w.released(TILE));
+                s.memory[..size].fill(0x44);
+            }
+            let list = s.copy(0);
+            s.submit(&[list]);
+            crate::frame::FOR_TEST.set(None);
+            let now = if coarse { s.dropped() == 0 } else { s.texel() == 0x44 };
+            assert_eq!(now, there, "{program}, coarse {coarse}");
+            assert_eq!(s.t.once.keeps.left, 0);
+        }
     }
 }
