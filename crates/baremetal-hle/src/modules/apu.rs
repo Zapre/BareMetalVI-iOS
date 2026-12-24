@@ -155,6 +155,8 @@ struct State {
     commands_waiting: VecDeque<(u64, CommandId, Command, Instant)>,
     commands: u32,
     dequeued: u32,
+    /// Commands refused as their stream's queue was full, since the decoding thread last looked.
+    refused: u32,
     closing: bool,
 }
 
@@ -239,6 +241,7 @@ pub extern "system" fn XApuConnect(
             commands_waiting: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            refused: 0,
             closing: false,
         }),
         work: Condvar::new(),
@@ -324,6 +327,7 @@ pub extern "system" fn XApuEnqueueCommand(
         return INVALID_STREAM;
     }
     if state.queued[stream] >= connection.per_stream {
+        state.refused = state.refused.saturating_add(1);
         return QUEUE_FULL;
     }
     state.queued[stream] += 1;
@@ -347,7 +351,7 @@ pub extern "system" fn XApuEnqueueCommand(
 /// phone. The title's mixer plays silence where a packet comes too late.
 fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) -> Watch {
     if let Some(class) = crate::thread_class::sound_decoder() {
-        tracing::info!(class, "audio decoder: its thread stands level with the title's mixer (BAREMETAL_THREAD_CLASSES=sound)");
+        tracing::info!(class, "audio decoder: its thread stands right under the title's mixer (BAREMETAL_THREAD_CLASSES=sound)");
     }
     let mut watch = Watch::new(streams, Instant::now());
     let mut decoders: Vec<Option<OpusDecoder>> = (0..streams).map(|_| None).collect();
@@ -366,7 +370,7 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
             if state.closing {
                 return watch;
             }
-            watch.taken(state.commands_waiting.len());
+            watch.taken(state.commands_waiting.len(), std::mem::take(&mut state.refused));
             let Some(next) = state.commands_waiting.pop_front() else {
                 continue;
             };
@@ -395,6 +399,9 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
                         Err(_) => E_INVALIDARG,
                     }
                 };
+                if result.error != S_OK {
+                    watch.failed();
+                }
             }
             Command::Deactivate => {
                 if let Some(d) = decoder.take() {
@@ -418,7 +425,10 @@ fn decode_commands(shared: &Shared, streams: usize, options: u32, event: usize) 
                         .then(|| unsafe { std::slice::from_raw_parts(command.input, command.input_length as usize) });
                     watch.packet(stream, asked, begun, Instant::now(), packet.map(|p| (p, result.frames)));
                 }
-                None => result.error = INVALID_STREAM,
+                None => {
+                    result.error = INVALID_STREAM;
+                    watch.failed();
+                }
             },
         }
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -940,6 +950,41 @@ mod tests {
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
+    /// A packet for a stream that was not activated, and a command more than
+    /// the stream's queue holds, are both in the count for the log.
+    #[test]
+    fn a_refused_command_is_counted() {
+        let input = ConnectInput { process: DECODE_OPUS, streams: 1, commands_per_stream: 2, memory: 0x1000, frames_per_output: 0, options: 0 };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let memory = output.memory.cast::<u8>();
+        let process = Process { id: id(PROCESS, 0), pitch_ramp: 0.0, target_pitch: 1.0, first_frame: 0, frame_count: 960, input_length: 1, input: memory, output_length: 64, output: memory };
+        let give = |command: *const CommandId| XApuEnqueueCommand(handle, command, std::ptr::null_mut());
+        for expected in [S_OK, S_OK, QUEUE_FULL] {
+            assert_eq!(give((&raw const process).cast()), expected);
+        }
+        let answer = || {
+            let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+            assert_eq!(dequeue(handle, result.as_mut_ptr()), S_OK);
+            // SAFETY: written by `XApuDequeueResult`.
+            unsafe { result.assume_init() }.error
+        };
+        assert_eq!((answer(), answer()), (INVALID_STREAM, INVALID_STREAM));
+        // The thread looks at what was refused as it takes the next command.
+        let notify = id(NOTIFY, 0);
+        assert_eq!(give(&raw const notify), S_OK);
+        assert_eq!(answer(), S_OK);
+        // SAFETY: a connection from `XApuConnect`, used by this thread alone.
+        let connection = unsafe { &mut *handle };
+        lock(connection).closing = true;
+        connection.shared.work.notify_all();
+        let mut watch = connection.decoder.take().unwrap().join().unwrap();
+        let counts = watch.due(Instant::now() + std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!((counts.packets, counts.bad, counts.refused), (0, 2, 1));
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
     /// A packet is decoded on the connection's own thread, not the title's:
     /// its result is pending until then. That thread asks for its class.
     #[test]
@@ -976,7 +1021,7 @@ mod tests {
         connection.shared.work.notify_all();
         let mut watch = connection.decoder.take().unwrap().join().unwrap();
         let counts = watch.due(Instant::now() + std::time::Duration::from_secs(10)).unwrap();
-        assert_eq!((counts.streams, counts.begun, counts.packets, counts.bad), (1, 1, 1, 0));
+        assert_eq!((counts.streams, counts.begun, counts.packets, counts.bad, counts.refused), (1, 1, 1, 0, 0));
         assert!(counts.busy > std::time::Duration::ZERO && counts.busy <= counts.longest && counts.waiting >= 1);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }

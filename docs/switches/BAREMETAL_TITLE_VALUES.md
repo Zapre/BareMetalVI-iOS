@@ -146,8 +146,11 @@ sets had one window. The names that are not here have not been measured.
 else changed, `32` took the title from about 1,250 packets of sound a second to 82 and the loudest moment of a second from
 -37 to -48 dB; both came back with `voices=title`. The yard mixes 194 sounds with all its people, 85 with a quarter of
 them, 68 without any. In play, seconds under -40 dB were 19 % of 559 with `32` and 2 % of the next 819 with all (not the
-same places). 1,250 packets a second are 6 to 7 % of a slow core, but the thread that decodes them has to get one: see `sound`
-of `BAREMETAL_THREAD_CLASSES`.
+same places). 1,250 packets a second are 6 to 7 % of a slow core, but the thread that decodes them has to get one: in the
+first loud scene with all voices it did 2,500 a second, and the few seconds in which it had a core show that at least 5,300
+were asked for: on average more than half of a sound was missing, and speech is not served first. All voices therefore go
+with the word `sound` in `BAREMETAL_THREAD_CLASSES`, which puts that thread right under the mixer. A build that does not
+know the word is better off with `voices=96` (not tried).
 
 A frame's look at 25 values takes under 0.1 µs on a PC, 0.5 µs when none of them is in its caches, 0.9 µs when all
 have to be written as well (`title_values::hold::tests::cost`). The look for the meters (`meters`, every 60 frames)
