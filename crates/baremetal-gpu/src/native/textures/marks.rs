@@ -590,6 +590,8 @@ fn say(suspects: usize, refused: usize, kept: &mut kept::Kept) {
         covered_kept = kept.len(),
         covered_kept_kib = kept.bytes() >> 10,
         covered_let_go = kept.take_let_go(),
+        covered_tables = kept.tables(),
+        covered_tables_cleared = kept.take_tables_cleared(),
         covered_small = kept.cuts(),
         covered_made_small = kept.take_made_small(),
         covered_small_used = kept.take_small_used(),

@@ -29,6 +29,12 @@
 //! The kept copies have [`MOST`] bytes together. An entry the title never writes again shows its copy
 //! for good, so past that the one kept longest goes as without the switch, and the new one is kept.
 //!
+//! Tables are apart ([`Title::is_table`]: at most [`SMALL_HELD`] bytes, never made small): a colour
+//! table is read through indices the host does not see and cannot be shown smaller, and cloth without
+//! it is black. A test on the phone with 1,024 KiB instead of 16 made clothes black: larger copies
+//! filled the [`MOST`] bytes in seconds, and the tables, kept longest, were cleared for them. So a
+//! table is cleared only where tables alone pass [`MOST`], and larger copies have what tables leave.
+//!
 //! `BAREMETAL_COVERED_HOLD_MIB=<n>`: covered textures do not go black. The rule above emptied 31,000
 //! textures in three minutes of a walk on the phone, up to 5,900 in ten seconds: one nobody named for
 //! 64 submissions, some four pictures, was emptied though its model came into view again a moment
@@ -46,6 +52,10 @@
 //! MiB is kept. Those work has named in the last 64 submissions are left alone, so with many of them
 //! the bytes pass the bound for that long: they are what the picture is drawn with.
 //!
+//! Tables count for none of this: they have [`MOST`] bytes of their own (10,240 of them) whatever `n`
+//! and wired memory are. Past those they take the room of the others, and one is cleared only when
+//! they have all of it.
+//!
 //! [`Title::covered`]: super::super::title::Title
 
 use super::super::host::DescriptorBackend;
@@ -62,7 +72,8 @@ const CUTS: usize = 32;
 /// Held copies in use that one sync passes over on the way to one that is not.
 const PASSES: usize = 64;
 /// Every held copy counts as at least this much, a page of the phone's memory: how small textures
-/// share pages is Metal's matter. One of at most this many bytes is not made small.
+/// share pages is Metal's matter. One of at most this many bytes is not made small, and is a table
+/// ([`Title::is_table`]) unless it was made small before.
 const SMALL_HELD: u64 = 16 << 10;
 
 /// A small covered copy that is kept.
@@ -77,6 +88,8 @@ struct KeptCopy {
     cut: bool,
     /// In [`Kept::last`].
     last: bool,
+    /// In [`Kept::tables`].
+    table: bool,
     /// When work had last used it as it was kept, or passed over ([`Title::used_at`]).
     used: (u64, u64),
 }
@@ -109,6 +122,12 @@ pub(in crate::native) struct Kept {
     last: std::collections::VecDeque<(usize, u64)>,
     /// What those of [`Kept::last`] have of `bytes`.
     last_bytes: u64,
+    /// The same of the tables ([`Title::is_table`]), which go after all others.
+    tables: std::collections::VecDeque<(usize, u64)>,
+    /// What the tables have of `bytes`.
+    table_bytes: u64,
+    /// Tables whose entries were cleared for room since the log took them.
+    tables_cleared: u64,
     /// How often one was kept.
     number: u64,
     bytes: u64,
@@ -171,10 +190,34 @@ impl Kept {
         self.forget(key);
         self.number += 1;
         let bytes = self.counted(bytes);
-        self.copies.insert(key, KeptCopy { by, bytes, number: self.number, cut: false, last: false, used: (0, 0) });
+        self.copies.insert(key, KeptCopy { by, bytes, number: self.number, cut: false, last: false, table: false, used: (0, 0) });
         self.bytes += bytes;
         self.order.push_back((key, self.number));
         Self::shorten(&mut self.order, &self.copies);
+    }
+
+    /// [`Self::keep`] for a table.
+    fn keep_table(&mut self, key: usize, by: usize, bytes: u64, used: (u64, u64)) {
+        self.keep(key, by, bytes);
+        let copy = self.copies.get_mut(&key).expect("just kept");
+        copy.table = true;
+        self.table_bytes += copy.bytes;
+        self.move_to_back(key, false, used);
+    }
+
+    /// Host bytes of the kept copies that are no tables.
+    fn other_bytes(&self) -> u64 {
+        self.bytes - self.table_bytes
+    }
+
+    /// The tables kept now.
+    pub(super) fn tables(&self) -> usize {
+        self.copies.values().filter(|c| c.table).count()
+    }
+
+    /// Tables cleared for room since the last call, for the log.
+    pub(super) fn take_tables_cleared(&mut self) -> u64 {
+        std::mem::take(&mut self.tables_cleared)
     }
 
     /// What a copy of `bytes` counts as.
@@ -189,14 +232,15 @@ impl Kept {
         }
     }
 
-    /// Held copy `key` is the one used last of those that can be made smaller, or of those that cannot
-    /// (`last`), its use being `used` now.
-    fn to_the_back(&mut self, key: usize, last: bool, used: (u64, u64)) {
+    /// Kept copy `key` is the one used last of those that can be made smaller, or of those that cannot
+    /// (`last`), or of the tables if it is one, its use being `used` now.
+    fn move_to_back(&mut self, key: usize, last: bool, used: (u64, u64)) {
         let Some(copy) = self.copies.get_mut(&key) else { return };
+        let last = last && !copy.table;
         self.number += 1;
         self.last_bytes = self.last_bytes - if copy.last { copy.bytes } else { 0 } + if last { copy.bytes } else { 0 };
         (copy.number, copy.used, copy.last) = (self.number, used, last);
-        let list = if last { &mut self.last } else { &mut self.order };
+        let list = if copy.table { &mut self.tables } else if last { &mut self.last } else { &mut self.order };
         list.push_back((key, self.number));
         Self::shorten(list, &self.copies);
     }
@@ -213,11 +257,14 @@ impl Kept {
         if copy.last {
             self.last_bytes = self.last_bytes - copy.bytes + bytes;
         }
+        if copy.table {
+            self.table_bytes = self.table_bytes - copy.bytes + bytes;
+        }
         copy.bytes = bytes;
         if grown && self.hold > 0 {
             self.cuts -= usize::from(std::mem::take(&mut copy.cut));
             let used = copy.used;
-            self.to_the_back(key, false, used);
+            self.move_to_back(key, false, used);
         }
     }
 
@@ -246,12 +293,18 @@ impl Kept {
         self.bytes -= copy.bytes;
         self.cuts -= usize::from(copy.cut);
         self.last_bytes -= if copy.last { copy.bytes } else { 0 };
+        self.table_bytes -= if copy.table { copy.bytes } else { 0 };
         Some(copy.by)
     }
 
-    /// The copy kept longest.
+    /// The copy kept longest that is no table.
     fn oldest(&mut self) -> Option<usize> {
         Self::front(&mut self.order, &self.copies)
+    }
+
+    /// The same of the tables.
+    fn oldest_table(&mut self) -> Option<usize> {
+        Self::front(&mut self.tables, &self.copies)
     }
 
     fn front(list: &mut std::collections::VecDeque<(usize, u64)>, copies: &FastMap<usize, KeptCopy>) -> Option<usize> {
@@ -309,30 +362,52 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 // [`Self::trim_held`] makes the room, at the end of the sweep.
                 self.hold(key, by, bytes);
             } else {
-                if !self.make_room(bytes) {
+                let table = self.is_table(key);
+                if !self.make_room(bytes, table) {
                     return false;
                 }
-                self.kept.keep(key, by, bytes);
+                if table {
+                    self.kept.keep_table(key, by, bytes, (0, 0));
+                } else {
+                    self.kept.keep(key, by, bytes);
+                }
             }
         }
         self.covered.remove(&key);
         true
     }
 
-    /// Whether `bytes` more fit under [`MOST`]: the copies kept longest go for that, their entries
-    /// cleared as without the switch. One that work uses counts as kept just now instead.
-    fn make_room(&mut self, bytes: u64) -> bool {
+    /// Whether covered copy `key` is one of the small textures work is read wrong without, a colour
+    /// table say: at most [`SMALL_HELD`] bytes, in title memory or on the host, all its levels there.
+    fn is_table(&self, key: usize) -> bool {
+        self.textures
+            .get(&key)
+            .is_some_and(|t| t.host_bytes.min(t.info.size as u64) <= SMALL_HELD && t.dropped == 0 && !self.shrunk.contains(&key))
+    }
+
+    /// Whether `bytes` more fit under [`MOST`], a `table`'s beside the other tables: the copies kept
+    /// longest go for that, their entries cleared as without the switch, and a table only for a table
+    /// that has no room among them. One that work uses counts as kept just now instead.
+    fn make_room(&mut self, bytes: u64, table: bool) -> bool {
         for _ in 0..LOOKS {
             if self.kept.bytes + bytes <= MOST {
-                break;
+                return true;
             }
             let Some(key) = self.kept.oldest() else { break };
             if !self.give_up(key, true) {
-                let KeptCopy { by, bytes: held, .. } = self.kept.copies[&key];
-                self.kept.keep(key, by, held);
+                self.kept.move_to_back(key, false, (0, 0));
             }
         }
-        self.kept.bytes + bytes <= MOST
+        for _ in 0..LOOKS {
+            if !table || self.kept.table_bytes + bytes <= MOST {
+                break;
+            }
+            let Some(key) = self.kept.oldest_table() else { break };
+            if !self.give_up(key, true) {
+                self.kept.move_to_back(key, false, (0, 0));
+            }
+        }
+        (if table { self.kept.table_bytes } else { self.kept.bytes }) + bytes <= MOST
     }
 
     /// Gives up the kept copies no entry shows any more, looking at [`LOOKS`] of them.
@@ -358,10 +433,15 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Covered copy `key` is held, of whatever size.
     fn hold(&mut self, key: usize, by: usize, bytes: u64) {
+        if self.is_table(key) {
+            let used = self.used_at(key);
+            self.kept.keep_table(key, by, bytes, used);
+            return;
+        }
         // One that cannot be made small is found out when its turn comes: it may not be filled yet.
         let (used, last) = (self.used_at(key), bytes <= SMALL_HELD);
         self.kept.keep(key, by, bytes);
-        self.kept.to_the_back(key, last, used);
+        self.kept.move_to_back(key, last, used);
         // Small since it was held under another placement.
         let cut = last && self.shrunk.contains(&key);
         self.kept.copies.get_mut(&key).expect("just kept").cut = cut;
@@ -383,9 +463,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if self.kept.hold == 0 {
             return;
         }
-        let most = if self.wired().excess() > 0 { self.kept.hold / 4 } else { self.kept.hold };
+        let bound = if self.wired().excess() > 0 { self.kept.hold / 4 } else { self.kept.hold };
+        // Tables past their own bytes take the room of the others, which go first.
+        let most = bound.saturating_sub(self.kept.table_bytes.saturating_sub(MOST));
         let (mut cuts, mut passed) = (0, 0);
-        while self.kept.bytes > most && passed < PASSES {
+        while self.kept.other_bytes() > most && passed < PASSES {
             let Some(key) = self.kept.oldest() else { break };
             let used = self.used_at(key);
             if self.textures.get(&key).is_some_and(|t| !self.holds_only_memory(key, t)) {
@@ -393,19 +475,19 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.uncover(key);
             } else if self.is_busy(key) {
                 passed += 1;
-                self.kept.to_the_back(key, false, used);
+                self.kept.move_to_back(key, false, used);
             } else if !self.host.texture_in_use(key) || cuts == CUTS {
-                if cuts == CUTS && self.kept.bytes <= most + most / 4 {
+                if cuts == CUTS && self.kept.other_bytes() <= most + most / 4 {
                     break;
                 }
                 if !self.give_up(key, true) {
                     passed += 1;
-                    self.kept.to_the_back(key, false, used);
+                    self.kept.move_to_back(key, false, used);
                 }
             } else {
                 let cut = self.small_levels(key).is_some_and(|levels| self.cut_from_copy(key, levels));
                 let used = self.used_at(key);
-                self.kept.to_the_back(key, true, used);
+                self.kept.move_to_back(key, true, used);
                 if cut {
                     cuts += 1;
                     let copy = self.kept.copies.get_mut(&key).expect("held");
@@ -424,7 +506,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if self.is_busy(key) || !self.give_up(key, true) {
                 passed += 1;
                 let used = self.used_at(key);
-                self.kept.to_the_back(key, true, used);
+                self.kept.move_to_back(key, true, used);
+            }
+        }
+        passed = 0;
+        while self.kept.table_bytes > MOST + bound && passed < PASSES {
+            let Some(key) = self.kept.oldest_table() else { break };
+            if self.is_busy(key) || !self.give_up(key, true) {
+                passed += 1;
+                let used = self.used_at(key);
+                self.kept.move_to_back(key, false, used);
             }
         }
     }
@@ -454,7 +545,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Gives up kept copy `key` unless work uses it, or an entry shows it and is not to be cleared
     /// (`clear`). Whether it is kept no more.
     fn give_up(&mut self, key: usize, clear: bool) -> bool {
-        let Some(&KeptCopy { by, .. }) = self.kept.copies.get(&key) else { return true };
+        let Some(&KeptCopy { by, table, .. }) = self.kept.copies.get(&key) else { return true };
         let Some(t) = self.textures.get(&key).filter(|_| self.covered_history.may_cover(by, key)) else {
             // Gone, or in use beside the placement over it.
             self.uncover_used(key);
@@ -475,6 +566,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             OVERLAP_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             OVERLAP_TRACE[3].fetch_add(info.size as u64, std::sync::atomic::Ordering::Relaxed);
             self.host.cover_texture(key);
+            self.kept.tables_cleared += u64::from(table);
         } else {
             self.host.evict_texture(key);
         }

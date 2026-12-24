@@ -49,8 +49,13 @@ fn layout(side: u32, mips: u32) -> Layout {
 
 impl World {
     fn new(blocks: usize, hold: u64) -> Self {
+        Self::of(2 * blocks, blocks * BLOCK, Kept { hold, ..Kept::default() })
+    }
+
+    /// `entries` heap entries and `bytes` of memory.
+    fn of(entries: usize, bytes: usize, kept: Kept) -> Self {
         let _retained = Box::new(retained::force(false));
-        let memory = vec![0x11u8; blocks * BLOCK];
+        let memory = vec![0x11u8; bytes];
         let pool = PoolInfo { id: 1, base: memory.as_ptr() as usize, len: memory.len(), memory_entry: None };
         let pools = Arc::new(PoolTable::default());
         pools.pool_created(&pool);
@@ -59,11 +64,11 @@ impl World {
         t.covered_clear = true;
         t.marks = Marks::new(true);
         t.incoming.fill_first = true;
-        t.kept = Kept { hold, ..Kept::default() };
+        t.kept = kept;
         t.host.backend.keep_steps.set(true);
-        let records = vec![[0u32; 8]; 2 * blocks];
+        let records = vec![[0u32; 8]; entries];
         let heap = t.host.heap(HeapKind::Resource, records.as_ptr() as u64, records.len()).unwrap();
-        Self { t, pool, memory, heap, records, keys: vec![0; 2 * blocks], _retained }
+        Self { t, pool, memory, heap, records, keys: vec![0; entries], _retained }
     }
 
     /// The title fills the memory of the texture of `entry` with `value` and makes a view of it.
@@ -73,9 +78,14 @@ impl World {
 
     fn place_mips(&mut self, entry: usize, value: u8, mips: u32) -> usize {
         let (at, side) = if entry.is_multiple_of(2) { (entry / 2 * BLOCK, 512) } else { (entry / 2 * BLOCK + OVER, 64) };
+        let size = layout(side, mips).size as usize;
+        assert!(size <= if side == 512 { BLOCK } else { BLOCK - OVER } && (side != 512 || size > OVER), "{size}");
+        self.place_at(entry, at, side, mips, value)
+    }
+
+    fn place_at(&mut self, entry: usize, at: usize, side: u32, mips: u32, value: u8) -> usize {
         let layout = layout(side, mips);
         let size = layout.size as usize;
-        assert!(size <= if side == 512 { BLOCK } else { BLOCK - OVER } && (side != 512 || size > OVER), "{size}");
         self.memory[at..at + size].fill(value);
         let address = (self.pool.base + at) as u64;
         marks::note(address as usize, size);
@@ -118,6 +128,9 @@ impl World {
             kept.copies.iter().filter(|(_, c)| c.last == last).map(|(k, _)| self.t.textures[k].host_bytes.max(SMALL)).sum()
         };
         assert_eq!((kept.bytes(), kept.last_bytes), (bytes(false) + bytes(true), bytes(true)));
+        let tables = kept.copies.iter().filter(|(_, c)| c.table).map(|(k, _)| self.t.textures[k].host_bytes.max(SMALL)).sum::<u64>();
+        assert_eq!(kept.table_bytes, tables);
+        assert!(kept.copies.values().all(|c| !c.table || !c.last && !c.cut));
         assert_eq!(kept.cuts(), kept.copies.values().filter(|c| c.cut).count());
         assert!(kept.copies.iter().all(|(k, c)| !c.cut || self.t.shrunk.contains(k)));
     }
@@ -276,6 +289,90 @@ fn what_cannot_be_made_small_goes_last() {
     w.check();
 }
 
+/// A colour table (entry 0) that no work names, and `later` textures after it, one covering the ones
+/// before it, the first of them the table. Half way wired memory passes its ceiling. What entry 0
+/// shows is the table all the time.
+fn a_table_and_10_000_later(kept: Kept, side: impl Fn(usize) -> u32) -> World {
+    const LATER: usize = 10_000;
+    let mut w = World::of(LATER + 1, (LATER << 8) + (2 << 20), kept);
+    let table = w.place_at(0, 0, 64, 7, 0x22);
+    submit(&mut w.t, &[]);
+    assert!(w.t.textures[&table].host_bytes <= SMALL && w.seen(0) == 0x22);
+    for i in 0..LATER {
+        let side = side(i);
+        w.place_at(1 + i, 0x800 + (i << 8), side, side.ilog2() + 1, 0x40 + (i % 64) as u8);
+        if i % 8 == 7 {
+            submit(&mut w.t, &[]);
+            assert_eq!(w.seen(0), 0x22, "after {i} more");
+        }
+        if i == LATER / 2 {
+            wire(&mut w.t, 7202);
+        }
+    }
+    for _ in 0..200 {
+        submit(&mut w.t, &[]);
+    }
+    assert_eq!((w.seen(0), w.dropped(0)), (0x22, 0));
+    assert!(w.t.kept.contains(table));
+    w
+}
+
+/// Held textures made small never push out a table, nor do other tables up to 10,000 of them, and a
+/// quarter of the bound under pressure is not the tables'.
+#[test]
+fn a_table_nobody_names_outlives_10_000_later_ones_that_are_held() {
+    for (all_tables, mib) in [(false, 128), (true, 16)] {
+        let side = |i: usize| if all_tables || i % 4 == 0 { 64 } else { 128 };
+        let mut w = a_table_and_10_000_later(Kept { hold: mib << 20, ..Kept::default() }, side);
+        w.check();
+        assert!(w.t.kept.other_bytes() <= (mib << 20) / 4, "the others keep to the bound");
+        assert_eq!(w.t.kept.take_tables_cleared(), 0);
+        assert!(all_tables || w.t.kept.take_made_small() > 1000);
+    }
+}
+
+/// `BAREMETAL_COVERED_KEEP_KIB` past 16: the larger copies kept have what the tables leave (test F1 on
+/// the phone: 1,024 made clothes black, 16 did not).
+#[test]
+fn a_table_nobody_names_outlives_10_000_later_ones_whatever_size_is_kept() {
+    for kib in [16, 1024] {
+        let mut w = a_table_and_10_000_later(Kept::new(kib << 10), |i| if i % 4 == 0 { 64 } else { 256 });
+        assert!(w.t.kept.bytes() <= MOST);
+        assert_eq!(w.t.kept.other_bytes() > MOST / 2, kib == 1024);
+        assert_eq!(w.t.kept.take_tables_cleared(), 0);
+    }
+}
+
+/// Tables past their own bytes take the room of the others first, and only then the one kept longest
+/// goes.
+#[test]
+fn a_table_is_cleared_after_all_others() {
+    let mut w = World::of(6, 6 * BLOCK, Kept { hold: 2 * LARGE, ..Kept::default() });
+    let large = [0, 1].map(|i| w.place_at(i, i * BLOCK, 512, 10, 0x21 + i as u8));
+    let tables = [2, 3].map(|i| w.place_at(i, i * BLOCK, 64, 7, 0x21 + i as u8));
+    submit(&mut w.t, &[]);
+    w.t.kept.bytes = MOST - SMALL;
+    w.t.kept.table_bytes = MOST - SMALL;
+    let cover = |w: &mut World, entry: usize| {
+        w.place_at(4, entry * BLOCK + 0x800, 64, 7, 0x77);
+        submit(&mut w.t, &[]);
+        [0, 1, 2, 3].map(|e| w.seen(e))
+    };
+    for entry in 0..3 {
+        assert_eq!(cover(&mut w, entry), [0x21, 0x22, 0x23, 0x24]);
+    }
+    assert_eq!(large.map(|k| w.t.textures[&k].dropped), [0, 0], "room for both, and for one more table");
+    assert_eq!(cover(&mut w, 3), [0x21, 0x22, 0x23, 0x24]);
+    assert_eq!(large.map(|k| w.t.textures[&k].dropped), [4, 0], "a large one makes the room");
+    // As many tables as have all the room there is.
+    w.t.kept.bytes += 2 * LARGE;
+    w.t.kept.table_bytes += 2 * LARGE;
+    submit(&mut w.t, &[]);
+    assert_eq!([0, 1, 2, 3].map(|e| w.seen(e)), [0, 0, 0, 0x24], "the others first, then the first table");
+    assert!(!w.t.kept.contains(tables[0]) && w.t.kept.contains(tables[1]));
+    assert_eq!(w.t.kept.take_tables_cleared(), 1);
+}
+
 /// The marks say when a held copy's memory is another's: without them none is held.
 #[test]
 fn nothing_is_held_without_the_marks_or_a_bound() {
@@ -316,8 +413,8 @@ fn a_walk_never_shows_an_empty_entry() {
                 w.check();
                 most = most.max(w.t.kept.bytes());
                 // Past the bound are only those that work has named in the last few pictures.
-                let idle = w.t.kept.copies.iter().any(|(&k, c)| !c.last && !w.t.is_named(k) && !w.t.heap_read_lately(k));
-                assert!(w.t.kept.bytes() <= hold || !idle, "{} bytes and one is idle", w.t.kept.bytes());
+                let idle = w.t.kept.copies.iter().any(|(&k, c)| !c.last && !c.table && !w.t.is_named(k) && !w.t.heap_read_lately(k));
+                assert!(w.t.kept.other_bytes() <= hold || !idle, "{} bytes and one is idle", w.t.kept.other_bytes());
                 empties[run] += (0..2 * BLOCKS).filter(|&e| placed[e] && w.seen(e) == 0).count();
             }
             // The walk over the pairs goes on: what the title showed to be in use is forgotten now
@@ -337,7 +434,6 @@ fn a_walk_never_shows_an_empty_entry() {
                 match *step {
                     Step::Filled(t) => _ = filled.insert(t),
                     Step::Entry(t) => early += usize::from(!filled.contains(&t)),
-                    _ => {}
                 }
             }
             assert_eq!(early, 2 * BLOCKS, "only as the title first makes each view, before the work that reads it");
