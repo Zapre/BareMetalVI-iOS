@@ -188,6 +188,7 @@ extern "C-unwind" fn pad_tick(_this: &AnyObject, _cmd: Sel, _timer: *mut AnyObje
         let gamepad: *mut AnyObject = msg_send![controller, extendedGamepad];
         let snapshot = snapshot_of(gamepad);
         note_input(&snapshot);
+        note_mark(&snapshot);
         gameinput::set_live_pad(snapshot);
     }
 }
@@ -237,6 +238,28 @@ fn note_input(s: &ControllerSnapshot) {
         logln!("pad input: nothing held");
     } else {
         logln!("pad input: {}", parts.join(", "));
+    }
+}
+
+/// With `BAREMETAL_TRACE_PLACE`: both sticks pressed in for a second write the owner's mark into the log
+/// (`crate::mark`), one line for each such hold, free of the limits of [`note_input`]. The title sees the
+/// sticks as always.
+fn note_mark(s: &ControllerSnapshot) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MARK: std::sync::Mutex<(crate::mark::Mark, Option<std::time::Instant>)> =
+        std::sync::Mutex::new((crate::mark::Mark::new(), None));
+    if !*ON.get_or_init(|| baremetal_core::switches::TRACE_PLACE.on()) {
+        return;
+    }
+    let Ok(mut mark) = MARK.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let began = *mark.1.get_or_insert(now);
+    if mark.0.read(s.left_stick && s.right_stick, now.duration_since(began).as_millis() as u64) {
+        drop(mark);
+        let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        logln!("{}", crate::mark::line(unix_ms, baremetal_gpu::frame::current()));
     }
 }
 

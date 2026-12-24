@@ -24,6 +24,18 @@
 //! A program belongs in a group only if nothing but the picture uses what it writes: not one that
 //! writes the arguments or the counts of commands that stay, or what the CPU reads back.
 //!
+//! A group with the item `count` (`water:off,count,<hash>,<hash>`) is never left out, whatever its
+//! turn or a tool says: its commands are counted, where the pipeline's flag is looked at anyway,
+//! and every [`COUNT_EVERY`] pictures a line says how many there were, the fewest and the most in
+//! one picture, and how many pictures had none ([`Window`]). Whether the title still draws
+//! something (water, a kind of model) when it is missing in the picture is read from that: a count
+//! that falls to none says the title stopped drawing it, one that stays that the host showed it
+//! wrong. Written with `off` before it, a build that does not know `count` runs the group too.
+//! A command is one call of the title's (a draw, a mesh dispatch, a dispatch, an indirect one
+//! whatever its records), counted where list-local recording asks about it. Work a switch sends
+//! through the locked path alone (`glue::FAST_RECORDING_OFF`: some traces) is not counted, and the
+//! line says when there is such a switch.
+//!
 //! # Programs that shade ray hits
 //!
 //! The title traces its rays in one program, which notes for each ray the material it hit; other
@@ -37,8 +49,8 @@
 //! made at launch ([`never_runs`]). Were a ray to hit after all, the light from the point it hit
 //! would be missing from the picture.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use baremetal_core::switches::{self, Switch};
 
@@ -79,10 +91,13 @@ struct Group {
     turn: (u16, u16),
     /// Whether it is left out from the launch on.
     asked: bool,
+    /// Its name, and whether it has the item `count`: its commands always run and are counted.
+    name: String,
+    counted: bool,
 }
 
 /// The groups `value` names: `<name>:<item>,<item>...;<name>:...`, an item being the hash of a
-/// shader, a turn `<run>/<of>`, or `off`.
+/// shader, a turn `<run>/<of>`, `off`, or `count`.
 fn parse_groups(value: &str) -> Vec<Group> {
     let turn = |item: &str| {
         let (run, of) = item.split_once('/')?;
@@ -97,11 +112,14 @@ fn parse_groups(value: &str) -> Vec<Group> {
             hashes: Vec::new(),
             turn: (0, 1),
             asked: true,
+            name: name.trim().to_owned(),
+            counted: false,
         };
         for item in items.split(',').map(str::trim) {
             match turn(item) {
                 Some(turn) => group.turn = turn,
                 None if item == "off" => group.asked = false,
+                None if item == "count" => group.counted = true,
                 None => group.hashes.extend(crate::pipeline::parse_skip_hashes(item)),
             }
         }
@@ -154,10 +172,15 @@ impl Rules {
     fn live(&self) -> [u32; 1 + GROUPS] {
         let mut words = [0; 1 + GROUPS];
         for (i, group) in self.groups.iter().enumerate() {
-            words[0] |= u32::from(group.asked) << i;
+            words[0] |= u32::from(group.asked && !group.counted) << i;
             words[1 + i] = u32::from(group.turn.0) | u32::from(group.turn.1) << 16;
         }
         words
+    }
+
+    /// The groups that are counted, a bit each: [`COUNTED`].
+    fn counted(&self) -> Reasons {
+        self.groups.iter().enumerate().fold(0, |all, (i, group)| all | Reasons::from(group.counted) << i)
     }
 }
 
@@ -169,12 +192,16 @@ fn rules() -> &'static Rules {
             for (word, value) in LIVE.iter().zip(rules.live()) {
                 word.store(value, Relaxed);
             }
-            OUT.store(out_in(0, &LIVE), Relaxed);
+            COUNTED.store(rules.counted(), Relaxed);
+            OUT.store(out_in(0, &LIVE) & !rules.counted(), Relaxed);
             let groups: Vec<String> = rules
                 .groups
                 .iter()
                 .enumerate()
-                .map(|(i, g)| format!("{i}: {}, {} programs, runs {}/{}, asked {}", g.what, g.hashes.len(), g.turn.0, g.turn.1, g.asked))
+                .map(|(i, g)| {
+                    let counted = if g.counted { ", counted and never left out" } else { "" };
+                    format!("{i}: {}, {} programs, runs {}/{}, asked {}{counted}", g.what, g.hashes.len(), g.turn.0, g.turn.1, g.asked)
+                })
                 .collect();
             tracing::info!(live = format_args!("{:p}", &LIVE), "skip groups: {}", groups.join("; "));
         }
@@ -188,6 +215,103 @@ fn rules() -> &'static Rules {
 pub(super) static LIVE: [AtomicU32; 1 + GROUPS] = [const { AtomicU32::new(0) }; 1 + GROUPS];
 /// The groups left out in the frame the title records now.
 static OUT: AtomicU32 = AtomicU32::new(0);
+/// The groups with the item `count`, a bit each: never in [`OUT`], whatever [`LIVE`] says.
+static COUNTED: AtomicU32 = AtomicU32::new(0);
+/// Commands of each counted group in the picture the title records now.
+static SEEN: [AtomicU64; GROUPS] = [const { AtomicU64::new(0) }; GROUPS];
+/// What the pictures of each counted group had since its last line.
+static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+/// Pictures between two lines of a counted group.
+const COUNT_EVERY: u64 = 64;
+
+/// What the pictures since the last line had of one counted group's commands.
+///
+/// A picture is what the title recorded between two of its presents. It presents from a thread of
+/// its own, beside those that record, so a picture's commands may fall on both sides of a present:
+/// one picture with few or none beside one with twice as many is that, not a missing piece. Two
+/// pictures with none in a row are not, so the longest run of them is said too, and it goes on over
+/// the lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Window {
+    pictures: u64,
+    commands: u64,
+    /// The fewest commands in one picture, and the frame presented then.
+    fewest: Option<(u64, u64)>,
+    most: u64,
+    /// Pictures with none.
+    none: u64,
+    /// Pictures with none in a row now, and the frame the first of them was presented as.
+    run: (u64, u64),
+    /// The longest such run that ended in this window or goes on.
+    longest: (u64, u64),
+}
+
+impl Window {
+    /// The picture presented as frame `frame` had `n` commands of the group.
+    fn picture(&mut self, n: u64, frame: u64) {
+        self.pictures += 1;
+        self.commands += n;
+        self.most = self.most.max(n);
+        if self.fewest.is_none_or(|(fewest, _)| n < fewest) {
+            self.fewest = Some((n, frame));
+        }
+        if n == 0 {
+            self.none += 1;
+            self.run = if self.run.0 == 0 { (1, frame) } else { (self.run.0 + 1, self.run.1) };
+            if self.run.0 > self.longest.0 {
+                self.longest = self.run;
+            }
+        } else {
+            self.run = (0, 0);
+        }
+    }
+
+    /// The line of group `name` once `every` pictures are in, from which on they are counted anew;
+    /// a run of pictures with none that has not ended goes on.
+    fn line(&mut self, name: &str, every: u64) -> Option<String> {
+        if self.pictures < every {
+            return None;
+        }
+        let next = Window { run: self.run, longest: self.run, ..Window::default() };
+        let was = std::mem::replace(self, next);
+        let (fewest, at) = was.fewest.unwrap_or_default();
+        let run = match was.longest {
+            (0, _) => String::new(),
+            (n, from) => format!(", the longest run of them {n} from picture {from}"),
+        };
+        Some(format!(
+            "counted group {name}: {} commands in {} pictures, the fewest {fewest} in picture {at}, the most {}, {} pictures with none{run} (BAREMETAL_SKIP_GROUPS, count)",
+            was.commands, was.pictures, was.most, was.none
+        ))
+    }
+}
+
+/// The title presented frame `frame`: each counted group's commands since the present before were
+/// one picture's ([`Window`]), and its line is said when it is due.
+fn count_pictures(groups: &[Group], counted: Reasons, frame: u64) {
+    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    windows.resize(groups.len(), Window::default());
+    for (i, group) in groups.iter().enumerate().filter(|(i, _)| counted >> i & 1 != 0) {
+        windows[i].picture(SEEN[i].swap(0, Relaxed), frame);
+        if let Some(line) = windows[i].line(&group.name, COUNT_EVERY) {
+            // Pictures are numbered by the title's presents; other lines say the frames it began.
+            let begun = crate::frame::current();
+            let locked = if all_asked_first() { "" } else { "; a switch sends some work through the locked path, which is not counted" };
+            tracing::info!(frame, begun, "skip groups: {line}{locked}");
+        }
+    }
+}
+
+/// Whether every kind of command takes the list-local path first, where it is counted.
+fn all_asked_first() -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        use super::glue::{FAST_DISPATCH, FAST_DRAW, FAST_INDIRECT_DISPATCH, FAST_INDIRECT_DRAW, FAST_MESH, FAST_THREADS};
+        super::glue::fast_recording_allowed(FAST_DISPATCH | FAST_THREADS | FAST_MESH | FAST_DRAW | FAST_INDIRECT_DISPATCH | FAST_INDIRECT_DRAW)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    true
+}
 
 /// The groups `live` leaves out in frame `frame`.
 fn out_in(frame: u64, live: &[AtomicU32; 1 + GROUPS]) -> Reasons {
@@ -204,8 +328,13 @@ fn out_in(frame: u64, live: &[AtomicU32; 1 + GROUPS]) -> Reasons {
 /// programs run together or not at all.
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub(crate) fn presented(frame: u64) {
-    if !rules().groups.is_empty() {
-        OUT.store(out_in(frame, &LIVE), Relaxed);
+    let rules = rules();
+    if !rules.groups.is_empty() {
+        let counted = COUNTED.load(Relaxed);
+        OUT.store(out_in(frame, &LIVE) & !counted, Relaxed);
+        if counted != 0 {
+            count_pictures(&rules.groups, counted, frame);
+        }
     }
 }
 
@@ -262,11 +391,15 @@ fn what(at: usize) -> &'static str {
 
 /// Whether a command of title pipeline `pipeline` is left out: then it is counted, and the words
 /// for it are returned (for the traces of the locked paths). The caller records nothing.
+///
+/// `first`: the command is asked about for the first time, by the list-local path, which every
+/// command takes first; the locked path asks again about one that path could not record, and once
+/// more for each round it needs. Only the first time counts for a counted group ([`SEEN`]).
 #[inline]
-pub(crate) fn left_out(pipeline: usize, kind: Kind) -> Option<&'static str> {
+pub(crate) fn left_out(pipeline: usize, kind: Kind, first: bool) -> Option<&'static str> {
     match crate::pipeline::skip(pipeline as This) {
         0 => None,
-        why => leave_out(why, kind),
+        why => leave_out(why, kind, first),
     }
 }
 
@@ -283,9 +416,24 @@ fn counted_as(why: Reasons, kind: Kind, out: Reasons) -> Option<usize> {
     }
 }
 
+/// A command of a pipeline with the reasons `why` is recorded: it is one more of each group of
+/// `counted` it is in ([`SEEN`], given as `seen`).
+#[inline]
+fn count_seen(why: Reasons, counted: Reasons, seen: &[AtomicU64; GROUPS]) {
+    let mut groups = why & counted;
+    while groups != 0 {
+        seen[groups.trailing_zeros() as usize].fetch_add(1, Relaxed);
+        groups &= groups - 1;
+    }
+}
+
 #[inline(never)]
-fn leave_out(why: Reasons, kind: Kind) -> Option<&'static str> {
-    let at = counted_as(why, kind, OUT.load(Relaxed))?;
+fn leave_out(why: Reasons, kind: Kind, first: bool) -> Option<&'static str> {
+    let counted = COUNTED.load(Relaxed);
+    if first {
+        count_seen(why, counted, &SEEN);
+    }
+    let at = counted_as(why, kind, OUT.load(Relaxed) & !counted)?;
     let what = what(at);
     if COUNTS[at].fetch_add(1, Relaxed) == 0 {
         if at == NOTHING_LOST {
@@ -339,6 +487,8 @@ mod tests {
             hashes: hashes.iter().map(|&h| h.to_owned()).collect(),
             turn,
             asked,
+            name: what.to_owned(),
+            counted: false,
         };
         let expected = [
             group("clouds", &["0011223344556677", "8899aabbccddeeff"], (1, 5), true),
@@ -380,6 +530,116 @@ mod tests {
         assert_eq!(rules_of(&[], true).live(), [0; 1 + GROUPS]);
     }
 
+    /// `count`: the group's commands run in every frame, with or without `off`, with a turn, and
+    /// when a tool asks for the group to be left out; each is counted for its group, and a command
+    /// of another group or of none is not.
+    #[test]
+    fn a_counted_group_never_leaves_a_command_out_and_counts_each() {
+        const VALUE: &str = "water:count,0011223344556677;jobs:off,count,1/4,8899aabbccddeeff;sky:1/3,0123456789abcdef,0011223344556677";
+        let rules = rules_of(&[(switches::SKIP_GROUPS, VALUE)], true);
+        assert_eq!(rules.groups.iter().map(|g| (g.name.as_str(), g.counted)).collect::<Vec<_>>(), [("water", true), ("jobs", true), ("sky", false)]);
+        let counted = rules.counted();
+        assert_eq!(counted, 0b011);
+        assert_eq!(rules.live()[0], 0b100, "a counted group is not asked out, off or not");
+        let of = |hash: &'static str| rules.of([hash].into_iter(), false);
+        let (water_and_sky, jobs, sky) = (of("0011223344556677"), of("8899aabbccddeeff"), of("0123456789abcdef"));
+        assert_eq!((water_and_sky, jobs, sky), (0b101, 0b010, 0b100));
+        let live = rules.live().map(AtomicU32::new);
+        // A tool asks for every group to be left out.
+        live[0].store(u32::MAX, Relaxed);
+        let seen = [const { AtomicU64::new(0) }; GROUPS];
+        let third = WORDS.len();
+        for frame in 0..12 {
+            let out = out_in(frame, &live) & !counted;
+            assert_eq!(out & counted, 0);
+            for kind in [Kind::Draw, Kind::Dispatch, Kind::IndirectDispatch] {
+                for why in [jobs, sky, 0] {
+                    count_seen(why, counted, &seen);
+                }
+                assert_eq!(counted_as(jobs, kind, out), None, "frame {frame}: counted, so it runs");
+                // The program two groups share goes by the one that is not counted.
+                count_seen(water_and_sky, counted, &seen);
+                let sky_out = frame % 3 >= 1;
+                assert_eq!(counted_as(water_and_sky, kind, out), sky_out.then_some(third + 2), "frame {frame}");
+                assert_eq!(counted_as(sky, kind, out), sky_out.then_some(third + 2));
+            }
+        }
+        let seen = seen.map(|n| n.into_inner());
+        assert_eq!(seen[..3], [36, 36, 0], "one a kind and frame for each counted group, none for the other");
+        assert!(seen[3..].iter().all(|&n| n == 0));
+        // Without the item nothing is counted and the turn decides, as before.
+        let plain = rules_of(&[(switches::SKIP_GROUPS, "water:0011223344556677")], true);
+        assert_eq!((plain.counted(), plain.live()[0]), (0, 1));
+    }
+
+    /// A command the list-local path could not record is asked about again by the locked path,
+    /// and once more for each round that takes: it is one command, counted once.
+    #[test]
+    fn a_command_asked_about_twice_is_counted_once() {
+        // The last group there can be, which no setting of a test run names; the process's own
+        // state, as `leave_out` reads it.
+        let (group, was) = (GROUPS - 1, COUNTED.fetch_or(1 << (GROUPS - 1), Relaxed));
+        let before = SEEN[group].load(Relaxed);
+        for kind in [Kind::Draw, Kind::Dispatch, Kind::IndirectDispatch] {
+            assert_eq!(leave_out(1 << group, kind, true), None, "the list-local path asks");
+            for _round in 0..3 {
+                assert_eq!(leave_out(1 << group, kind, false), None, "the locked path asks again");
+            }
+        }
+        assert_eq!(SEEN[group].load(Relaxed) - before, 3);
+        COUNTED.store(was, Relaxed);
+    }
+
+    /// The pictures of a counted group: the sum, the fewest with its frame, the most, those with
+    /// none and the longest run of them, which goes on over a line.
+    #[test]
+    fn a_counted_groups_line_has_the_fewest_and_the_pictures_with_none() {
+        let mut window = Window::default();
+        let pictures = [164, 165, 0, 328, 164, 12, 0, 0];
+        for (i, n) in pictures.into_iter().enumerate() {
+            assert_eq!(window.line("water", 8), None, "not before {} pictures", pictures.len());
+            window.picture(n, 100 + i as u64);
+        }
+        assert_eq!((window.fewest, window.most, window.none, window.longest), (Some((0, 102)), 328, 3, (2, 106)));
+        let line = window.line("water", 8).expect("eight pictures are in");
+        assert_eq!(line, "counted group water: 833 commands in 8 pictures, the fewest 0 in picture 102, the most 328, 3 pictures with none, the longest run of them 2 from picture 106 (BAREMETAL_SKIP_GROUPS, count)");
+        // The run of pictures with none goes on: the next line counts it from where it began.
+        assert_eq!((window.pictures, window.commands, window.run, window.longest), (0, 0, (2, 106), (2, 106)));
+        window.picture(0, 108);
+        window.picture(7, 109);
+        window.picture(9, 110);
+        let line = window.line("water", 3).expect("three pictures");
+        assert_eq!(line, "counted group water: 16 commands in 3 pictures, the fewest 0 in picture 108, the most 9, 1 pictures with none, the longest run of them 3 from picture 106 (BAREMETAL_SKIP_GROUPS, count)");
+        for frame in 111..114 {
+            window.picture(5, frame);
+        }
+        let line = window.line("water", 3).expect("three pictures");
+        assert_eq!(line, "counted group water: 15 commands in 3 pictures, the fewest 5 in picture 111, the most 5, 0 pictures with none (BAREMETAL_SKIP_GROUPS, count)");
+    }
+
+    /// As many counted groups as there can be groups: each has its bit and its count, clear of the
+    /// bits of the other reasons.
+    #[test]
+    fn every_group_there_can_be_may_be_counted() {
+        let value: String = (0..GROUPS + 2).map(|i| format!("g{i}:off,count,{i:016x};")).collect();
+        let groups = parse_groups(&value);
+        assert_eq!(groups.len(), GROUPS);
+        let rules = Rules { listed: Vec::new(), groups, no_hits: false };
+        let counted = rules.counted();
+        assert_eq!(counted, (1 << GROUPS) - 1);
+        assert_eq!(counted & (LISTED | NO_HITS | OWN), 0);
+        assert_eq!(rules.live()[0], 0);
+        let seen = [const { AtomicU64::new(0) }; GROUPS];
+        for i in 0..GROUPS {
+            let why = rules.of([format!("{i:016x}")].iter().map(String::as_str), false);
+            assert_eq!(why, 1 << i);
+            count_seen(why | LISTED | NO_HITS | OWN, counted, &seen);
+            assert_eq!(counted_as(why, Kind::Draw, 0), None);
+        }
+        assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
+        assert_eq!(SEEN.len(), GROUPS);
+    }
+
     #[test]
     fn programs_for_ray_hits_are_left_out_only_while_no_ray_can_hit() {
         let hash = || ["0011223344556677"].into_iter();
@@ -409,16 +669,16 @@ mod tests {
     fn a_command_left_out_is_counted_under_its_kind() {
         let count = |i: usize| COUNTS[i].load(Relaxed);
         let (draws, dispatches, hits, all) = (count(0), count(1), count(2), listed());
-        assert_eq!(leave_out(LISTED, Kind::Draw), Some("a draw skipped by BAREMETAL_SKIP_PIPELINES"));
+        assert_eq!(leave_out(LISTED, Kind::Draw, true), Some("a draw skipped by BAREMETAL_SKIP_PIPELINES"));
         for kind in [Kind::Dispatch, Kind::IndirectDispatch] {
-            assert_eq!(leave_out(LISTED, kind), Some("a dispatch skipped by BAREMETAL_SKIP_PIPELINES"));
+            assert_eq!(leave_out(LISTED, kind, false), Some("a dispatch skipped by BAREMETAL_SKIP_PIPELINES"));
         }
-        assert!(leave_out(NO_HITS, Kind::IndirectDispatch).is_some());
-        assert_eq!(leave_out(NO_HITS, Kind::Dispatch), None, "its counts are in the call: it runs");
+        assert!(leave_out(NO_HITS, Kind::IndirectDispatch, true).is_some());
+        assert_eq!(leave_out(NO_HITS, Kind::Dispatch, true), None, "its counts are in the call: it runs");
         assert_eq!((count(0), count(1), count(2)), (draws + 1, dispatches + 2, hits + 1));
         assert_eq!(listed(), all + 3, "dispatches without groups are no dropped work");
         assert!(totals().iter().any(|t| t == &format!("{} a dispatch skipped by BAREMETAL_SKIP_PIPELINES", dispatches + 2)));
-        assert_eq!(left_out(0, Kind::Draw), None, "no pipeline bound");
+        assert_eq!(left_out(0, Kind::Draw, true), None, "no pipeline bound");
         assert_eq!(listed(), all + 3, "and nothing counted for it");
     }
 

@@ -102,7 +102,7 @@ pub(crate) fn drawing() -> Option<View> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const BASE: usize = 0x1_4000_0000;
@@ -127,7 +127,7 @@ mod tests {
     }
 
     /// Memory that holds `parts`, and nothing else.
-    fn memory(parts: Vec<(usize, Vec<u8>)>) -> impl Fn(usize, &mut [u8]) -> bool {
+    pub(crate) fn memory(parts: Vec<(usize, Vec<u8>)>) -> impl Fn(usize, &mut [u8]) -> bool {
         move |at, out| {
             let part = parts
                 .iter()

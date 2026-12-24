@@ -282,6 +282,184 @@ pub(crate) struct RunsIdle {
     seen: BTreeMap<usize, (usize, usize, usize)>,
     /// Ranges found remapped as they were since the start (the line's count is since the last line).
     same_total: u64,
+    /// For the line: the pages lookups found without a run ([`Holes`]).
+    holes: Holes,
+}
+
+/// The most pages the line names ([`Holes::first`]).
+const NAMED: usize = 8;
+
+/// One of the first pages of a line's window a sweep found marked while idle with no run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Named {
+    pool: usize,
+    page: u64,
+    /// The title's frame of the sweep that found it.
+    frame: u64,
+    /// The title address a lookup reached it at, and whether a buffer view of the title lay over
+    /// that (`None`: views are not followed), once [`RunsIdle::name`] was told; `sought`: it was
+    /// asked.
+    place: Option<(u64, Option<bool>)>,
+    sought: bool,
+}
+
+/// For the line: where lookups by address read zeros since the last one. A lookup into a page no
+/// run holds reads zeros from then until the runs are followed and the page tables made again.
+/// How long that was is not known to the frame: the mark is found by the sweep after the lookup,
+/// which may have come at any time since the sweep before. So a page counts from that sweep's
+/// frame to the frame of the follow that made its run again: the longest it can have read zeros.
+/// With the marks read every frame (`BAREMETAL_POOL_RUNS_LOOK=1`) that is 1 frame, or 2 where the
+/// follow came a frame later; with eight frames between two reads it was up to 9. (A mark the GPU
+/// stored while a sweep read the marks is found by the next one: then it was one look longer, which
+/// nothing here can tell.)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Holes {
+    /// The title's frame of the last sweep that was done, and of the follow under way.
+    swept: u64,
+    following: u64,
+    /// Idle pages asked back and not followed yet: pool, page, the frame they count from.
+    open: Vec<(usize, u64, u64)>,
+    /// The longest stretch in frames, with its pool and page; pages that had no run after the
+    /// follow either.
+    longest: Option<(u64, usize, u64)>,
+    unmade: u64,
+    /// Idle pages asked back in the sweep under way; the most in one, with its frame.
+    now: u64,
+    most: (u64, u64),
+    /// The MiB blocks asked back in the sweep under way, by pool, and the pages marked in them after
+    /// the one that asked: they come back with it ([`TOGETHER`]) and read zeros as it did.
+    blocks: std::collections::HashSet<(usize, u64)>,
+    beside: u64,
+    /// Pages marked with no run that were not idle: not shown (the GPU cannot reach them, they
+    /// hold no data, or they are counted as a texture's), and shown but not followed yet (mapped
+    /// since the last follow).
+    hidden: u64,
+    fresh: u64,
+    /// Follows at which the views kept no pages, the phone's wired memory being past their most
+    /// (`viewed_pages`).
+    no_room: u64,
+    first: Vec<Named>,
+}
+
+impl Holes {
+    /// A sweep in frame `frame` found idle page `page` of pool `pool` marked with no run.
+    fn asked_back(&mut self, pool: usize, page: u64, frame: u64) {
+        // No sweep before this one: the lookup came in this frame at the earliest.
+        let from = if self.swept == 0 { frame } else { self.swept.min(frame) };
+        self.open.push((pool, page, from));
+        self.now += 1;
+        self.blocks.insert((pool, page / TOGETHER));
+        if self.first.len() < NAMED {
+            self.first.push(Named { pool, page, frame, place: None, sought: false });
+        }
+    }
+
+    /// A sweep found shown page `page` of pool `pool` marked with no run, and not idle: one of a MiB
+    /// asked back in this sweep, or one mapped since the runs were followed.
+    fn not_idle(&mut self, pool: usize, page: u64) {
+        if self.blocks.contains(&(pool, page / TOGETHER)) {
+            self.beside += 1;
+            self.now += 1;
+        } else {
+            self.fresh += 1;
+        }
+    }
+
+    /// The sweep in frame `frame` is done.
+    fn swept(&mut self, frame: u64) {
+        let now = std::mem::take(&mut self.now);
+        if now > self.most.0 {
+            self.most = (now, frame);
+        }
+        self.blocks.clear();
+        self.swept = frame;
+    }
+
+    /// Pool `pool`'s runs were followed: each of its pages asked back has its run again
+    /// (`has_run`), or has none.
+    fn followed(&mut self, pool: usize, has_run: &dyn Fn(u64) -> bool) {
+        let following = self.following;
+        let (mut longest, mut unmade) = (self.longest, self.unmade);
+        self.open.retain(|&(p, page, from)| {
+            if p != pool {
+                return true;
+            }
+            if has_run(page) {
+                let frames = following.saturating_sub(from);
+                if longest.is_none_or(|(most, ..)| frames > most) {
+                    longest = Some((frames, pool, page));
+                }
+            } else {
+                unmade += 1;
+            }
+            false
+        });
+        (self.longest, self.unmade) = (longest, unmade);
+    }
+
+    /// What the line says, since the last one; `pages`: idle pages asked back in that time;
+    /// `stream`: the stream pool's id. What is still to be followed stays for the next line.
+    fn say(&mut self, pages: u64, stream: Option<usize>) -> String {
+        let next = Holes {
+            swept: self.swept,
+            following: self.following,
+            open: std::mem::take(&mut self.open),
+            now: self.now,
+            blocks: std::mem::take(&mut self.blocks),
+            ..Holes::default()
+        };
+        let was = std::mem::replace(self, next);
+        let no_room = match was.no_room {
+            0 => String::new(),
+            n => format!("; the views kept no pages at {n} follows (the phone's wired memory past their most)"),
+        };
+        if pages == 0 && was.hidden == 0 && was.fresh == 0 && was.longest.is_none() && was.unmade == 0 {
+            return format!("no lookup read zeros{no_room}");
+        }
+        let longest = match was.longest {
+            Some((frames, pool, page)) => format!(
+                "at the longest {frames} frames from the look before a lookup with no run to its run made again ({}page {page:#x})",
+                pool_name(pool, stream)
+            ),
+            None => "none of them has its run again yet".to_owned(),
+        };
+        let idle = match pages {
+            0 if was.unmade == 0 && was.longest.is_none() => "no idle page".to_owned(),
+            _ => format!(
+                "{pages} idle pages and {} more of their MiB, {longest}, at the most {} at one look (frame {}), {} got no run",
+                was.beside, was.most.0, was.most.1, was.unmade
+            ),
+        };
+        let first: Vec<String> = was
+            .first
+            .iter()
+            .map(|n| {
+                let place = match n.place {
+                    Some((address, viewed)) => format!(
+                        "{address:#x} {}",
+                        match viewed {
+                            Some(true) => "under a view",
+                            Some(false) => "under no view",
+                            None => "(views are not followed)",
+                        }
+                    ),
+                    None if n.sought => "mapped nowhere now".to_owned(),
+                    None => "not named yet".to_owned(),
+                };
+                format!("{}page {:#x} frame {} {place}", pool_name(n.pool, stream), n.page, n.frame)
+            })
+            .collect();
+        let first = if first.is_empty() { String::new() } else { format!("; the first: {}", first.join(", ")) };
+        format!(
+            "lookups read zeros: {idle}; marked with no run besides: {} not shown, {} not followed yet{no_room}{first}",
+            was.hidden, was.fresh
+        )
+    }
+}
+
+/// What the line calls pool `pool`.
+fn pool_name(pool: usize, stream: Option<usize>) -> String {
+    if stream == Some(pool) { "stream pool ".to_owned() } else { format!("pool {pool} ") }
 }
 
 /// Whether pages of one pool may be shown, for [`super::regions::Regions::collect`] and `cover`.
@@ -369,6 +547,7 @@ impl RunsIdle {
             same_keeps: false,
             seen: BTreeMap::new(),
             same_total: 0,
+            holes: Holes::default(),
         }
     }
 
@@ -510,6 +689,7 @@ impl RunsIdle {
             return;
         }
         self.looked = self.now(frame);
+        self.holes.following = frame;
         self.counted = counted;
         let resized = std::mem::replace(&mut self.chunk, chunk) != chunk;
         self.pools.retain(|id, p| {
@@ -523,6 +703,7 @@ impl RunsIdle {
         });
         let known = &self.pools;
         self.back.retain(|(pool, _)| known.contains_key(pool));
+        self.holes.open.retain(|(pool, ..)| known.contains_key(pool));
     }
 
     /// Preserve the actual mapping edits, independent of the table's
@@ -711,6 +892,7 @@ impl RunsIdle {
                 self.counts.dropped_bytes += n;
             }
         }
+        self.holes.followed(pool, &|page| find(page * PAGE).is_some());
         let mut runs = std::collections::HashSet::new();
         self.back.retain(|&(p, page)| {
             if p == pool {
@@ -782,16 +964,25 @@ impl RunsIdle {
         if self.on() {
             self.swept_pages += 1;
         }
+        let swept_in = frame;
         let (frames, frame) = (self.frames, self.now(frame));
         let cut = self.cut_due(frame);
         let Some(p) = self.pools.get_mut(&pool) else {
+            // A pool the runs have not followed yet.
+            self.holes.fresh += u64::from(!held && frames != 0);
             return false;
         };
         let page = at / PAGE;
         if page as usize >= p.last.len() {
             return false;
         }
-        let back = !held && bit(&p.shown, page) && p.idle_cut(page, frame, frames, cut);
+        let shown = bit(&p.shown, page);
+        let back = !held && shown && p.idle_cut(page, frame, frames, cut);
+        if !held && !back {
+            // It reads zeros all the same: beside a page asked back, or for another reason than
+            // the idle rule.
+            if shown { self.holes.not_idle(pool, page) } else { self.holes.hidden += 1 }
+        }
         let with = if back {
             page / TOGETHER * TOGETHER..(page / TOGETHER + 1) * TOGETHER
         } else {
@@ -804,8 +995,42 @@ impl RunsIdle {
         if back {
             self.back.push((pool, page));
             self.counts.pages += 1;
+            self.holes.asked_back(pool, page, swept_in);
         }
         back
+    }
+
+    /// Whether a page the line is to name has no title address yet ([`Self::name`]).
+    pub fn unnamed(&self) -> bool {
+        self.holes.first.iter().any(|n| !n.sought)
+    }
+
+    /// For the line: `place` gives, for byte `at` of pool `pool` a sweep in frame `frame` found
+    /// marked, the title address the lookup reached it at and whether a buffer view of the title
+    /// lay over that (`None` where views are not followed); `None`: nothing maps the page now.
+    /// Each page is asked about once.
+    pub fn name(&mut self, place: &dyn Fn(usize, u64, u64) -> Option<(u64, Option<bool>)>) {
+        for n in self.holes.first.iter_mut().filter(|n| !n.sought) {
+            (n.place, n.sought) = (place(n.pool, n.page * PAGE, n.frame), true);
+        }
+    }
+
+    /// The line's part on the pages lookups found without a run, for all the time since a line was
+    /// last said: for a replay (`pool_replay`), which says none.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn zeros(&mut self, stream: Option<usize>) -> String {
+        self.holes.say(self.counts.pages, stream)
+    }
+
+    /// The pages the line is to name so far: pool, page, and what [`Self::name`] was told.
+    #[cfg(test)]
+    pub(crate) fn named(&self) -> Vec<(usize, u64, Option<(u64, Option<bool>)>)> {
+        self.holes.first.iter().map(|n| (n.pool, n.page, n.place)).collect()
+    }
+
+    /// A follow at which the views kept no pages for the phone's wired memory (`viewed_pages`).
+    pub fn views_had_no_room(&mut self) {
+        self.holes.no_room += u64::from(self.on());
     }
 
     /// A sweep found the page at byte `at` of pool `pool` written by a store or an atomic through the
@@ -839,6 +1064,7 @@ impl RunsIdle {
         if !self.on() {
             return;
         }
+        self.holes.swept(frame);
         let drawing = std::mem::take(&mut self.swept_pages) >= DRAWING;
         if let Clock::Drawn { .. } = self.clock {
             let mut time = self.now(frame);
@@ -878,7 +1104,8 @@ impl RunsIdle {
                 _ => "going",
             };
             let written = (self.written_pages() * PAGE) >> 20;
-            tracing::info!(frame, "{}; frames drawn {} ({clock}); kept for the GPU's stores {written} MiB; idle checkpoints={} history misses={}", line(&counts, self.frames), self.now(frame), counts.checkpoints, counts.history_misses);
+            let holes = self.holes.say(counts.pages, baremetal_core::pool_runs::stream_pool().map(|s| s.pool));
+            tracing::info!(frame, "{}; frames drawn {} ({clock}); kept for the GPU's stores {written} MiB; idle checkpoints={} history misses={}; {holes}", line(&counts, self.frames), self.now(frame), counts.checkpoints, counts.history_misses);
         }
     }
 }
@@ -910,7 +1137,7 @@ fn line(c: &Counts, frames: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::regions::Regions;
-    use super::{CUT_FRAMES, CUT_SWEEPS, Counts, Cut, DRAWING, LEAST, NEVER, PAGE, RunsIdle, WORLD_BINDS, line};
+    use super::{CUT_FRAMES, CUT_SWEEPS, Counts, Cut, DRAWING, Holes, LEAST, NEVER, PAGE, RunsIdle, WORLD_BINDS, line};
 
     const FRAMES: u32 = 100;
     /// Pool 7, of 16 pages.
@@ -1339,6 +1566,124 @@ mod tests {
             text.contains("let go 1 runs (0 MiB), made again 2 runs (0 MiB) for 2 pages"),
             "{text}"
         );
+    }
+
+    /// A pool of 4 MiB whose page 12 the GPU cannot reach, followed at frame 0, for the tests of the
+    /// line's pages.
+    fn holes_pool() -> ((usize, usize, u64), RunsIdle) {
+        let pool = (7, 0x1000_0000, 64 * PAGE);
+        let mut idle = RunsIdle::new(Some(FRAMES));
+        idle.begin(0, 0, PAGE, &[pool]);
+        idle.pool(pool, &[u64::MAX], None, &|p| p != 12, 0);
+        (pool, idle)
+    }
+
+    /// The line says how long lookups can have read zeros: from the look before the one that found
+    /// the mark to the follow that made the run again. With the marks read every eight frames that
+    /// is up to nine frames; it names the pages, and counts apart those that read zeros for
+    /// another reason than the idle rule.
+    #[test]
+    fn the_line_says_how_long_and_where_lookups_read_zeros() {
+        let (pool, mut idle) = holes_pool();
+        let late = 1 + u64::from(FRAMES);
+        idle.swept(late);
+        let look = late + 8;
+        assert!(!idle.marked(7, 2 * PAGE, true, look), "a run holds it");
+        assert!(!idle.marked(7, 2 * PAGE + 5, false, look), "shown, marked just now: not followed yet");
+        assert!(!idle.marked(7, 12 * PAGE, false, look), "not shown");
+        assert!(!idle.marked(3, 0, false, look), "a pool not followed");
+        assert!(idle.marked(7, 5 * PAGE + 1, false, look));
+        // Two more of page 5's MiB, which came back with it: they read zeros as it did.
+        assert!(!idle.marked(7, 6 * PAGE, false, look) && !idle.marked(7, 15 * PAGE, false, look));
+        assert!(idle.marked(7, 40 * PAGE, false, look));
+        assert!(idle.unnamed());
+        idle.swept(look);
+        assert!(idle.marked(7, 20 * PAGE, false, look + 1), "the next look finds one more");
+        idle.swept(look + 1);
+        // The pages are named before the follow: one under a view, one that nothing maps now, one
+        // where views are not followed.
+        idle.name(&|pool, at, frame| match (pool, at / PAGE) {
+            (7, 5) => Some((0x7_0005_0000, Some(frame == look))),
+            (7, 20) => Some((0x7_0014_0000, None)),
+            _ => None,
+        });
+        assert!(!idle.unnamed());
+        idle.name(&|_, _, _| panic!("each page is asked about once"));
+        // The follow comes a frame after the second look: pages 5 and 20 have runs again, 40 has none.
+        idle.begin(look + 2, 0, PAGE, &[pool]);
+        idle.followed(7, &[], &|p| p != 12, &|at| matches!(at / PAGE, 5 | 20).then_some((at, PAGE)));
+        assert_eq!(idle.holes.longest, Some((10, 7, 5)), "from the look at {late} to the follow at {}", look + 2);
+        assert_eq!((idle.holes.unmade, idle.holes.most, idle.holes.hidden, idle.holes.fresh), (1, (4, look), 1, 2));
+        assert_eq!(idle.holes.beside, 2);
+        assert!(idle.holes.open.is_empty());
+        let pages = idle.counts.pages;
+        assert_eq!(
+            idle.holes.say(pages, Some(7)),
+            format!(
+                "lookups read zeros: 3 idle pages and 2 more of their MiB, at the longest 10 frames from the look before a lookup with no run to its run made again (stream pool page 0x5), at the most 4 at one look (frame {look}), 1 got no run; marked with no run besides: 1 not shown, 2 not followed yet; the first: stream pool page 0x5 frame {look} 0x700050000 under a view, stream pool page 0x28 frame {look} mapped nowhere now, stream pool page 0x14 frame {} 0x700140000 (views are not followed)",
+                look + 1
+            )
+        );
+        // The next line starts anew.
+        assert_eq!(idle.holes.say(0, Some(7)), "no lookup read zeros");
+        idle.views_had_no_room();
+        assert_eq!(idle.holes.say(0, None), "no lookup read zeros; the views kept no pages at 1 follows (the phone's wired memory past their most)");
+    }
+
+    /// With the marks read every frame, as `BAREMETAL_POOL_RUNS_LOOK` has them unless told
+    /// otherwise, a page reads zeros for one frame, or two where the follow comes a frame after the
+    /// look; a page asked back and not followed when a line is said counts in the next one.
+    #[test]
+    fn with_a_look_every_frame_a_lookup_reads_zeros_for_one_frame_or_two() {
+        let (pool, mut idle) = holes_pool();
+        let late = 1 + u64::from(FRAMES);
+        for frame in late - 4..late {
+            idle.swept(frame);
+        }
+        assert!(idle.marked(7, 5 * PAGE, false, late));
+        idle.swept(late);
+        idle.begin(late, 0, PAGE, &[pool]);
+        idle.followed(7, &[], &|_| true, &|at| Some((at, PAGE)));
+        assert_eq!(idle.holes.longest, Some((1, 7, 5)));
+        assert!(idle.marked(7, 30 * PAGE, false, late + 1));
+        idle.swept(late + 1);
+        // A line before the follow: the page is not lost to the next.
+        let said = idle.holes.say(2, None);
+        assert!(said.starts_with("lookups read zeros: 2 idle pages and 0 more of their MiB, at the longest 1 frames from the look before"), "{said}");
+        assert!(said.contains("(pool 7 page 0x5), at the most 1 at one look"), "{said}");
+        assert_eq!(idle.holes.open, [(7, 30, late)]);
+        idle.begin(late + 2, 0, PAGE, &[pool]);
+        idle.followed(7, &[], &|_| true, &|at| Some((at, PAGE)));
+        assert_eq!(idle.holes.longest, Some((2, 7, 30)));
+        let said = idle.holes.say(0, None);
+        assert!(said.starts_with("lookups read zeros: 0 idle pages and 0 more of their MiB, at the longest 2 frames"), "{said}");
+        // A pool that went takes its pages along, and a page the follow gives no run is counted so.
+        assert!(idle.marked(7, 45 * PAGE, false, late + 3));
+        idle.swept(late + 3);
+        idle.begin(late + 3, 0, PAGE, &[]);
+        assert!(idle.holes.open.is_empty());
+        // The first sweep of all: the page counts from that sweep's own frame.
+        let (pool, mut first) = holes_pool();
+        assert!(first.marked(7, 5 * PAGE, false, late));
+        first.swept(late);
+        first.begin(late + 1, 0, PAGE, &[pool]);
+        first.followed(7, &[], &|_| true, &|_| None);
+        assert_eq!((first.holes.longest, first.holes.unmade), (None, 1));
+        assert_eq!(first.holes.say(1, None), "lookups read zeros: 1 idle pages and 0 more of their MiB, none of them has its run again yet, at the most 1 at one look (frame 101), 1 got no run; marked with no run besides: 0 not shown, 0 not followed yet; the first: pool 7 page 0x5 frame 101 not named yet");
+    }
+
+    /// Off, nothing of the line's pages is noted.
+    #[test]
+    fn off_notes_no_pages_for_the_line() {
+        let mut idle = RunsIdle::new(None);
+        idle.begin(1, 0, PAGE, &[POOL]);
+        assert!(!idle.marked(7, 3 * PAGE, false, 1_000));
+        assert!(!idle.marked(9, 0, false, 1_000));
+        idle.swept(1_000);
+        idle.views_had_no_room();
+        idle.followed(7, &[], &|_| true, &|_| None);
+        assert_eq!(idle.holes, Holes::default());
+        assert!(!idle.unnamed());
     }
 
     #[test]
