@@ -1956,7 +1956,7 @@ mod tests {
     #[test]
     fn quick_loops_decode_as_the_plain_ones() {
         let mut noise = Noise(0x3c6e_f372_fe94_f82b);
-        let (mut good, mut bad) = (0, 0);
+        let (mut good, mut bad) = ([0; 2], 0);
         for channels in [1, 2] {
             for rate in [24_000, 32_000, 44_100, 48_000] {
                 let mut quick = Decoder::new(channels, rate);
@@ -1974,6 +1974,18 @@ mod tests {
                             set_bits(&mut data, 16, 1, 0);
                             set_bits(&mut data, 25, 3, 0);
                             set_bits(&mut data, 28, 2, 0b10 | u32::from(round % 2 == 0));
+                        } else {
+                            // Stereo: both channels in one tile of one length, no post-processing, gain, no trim, no
+                            // fill, no reserved bit, then the two channels as they are or as sum and difference in
+                            // every band, coefficients of both sent.
+                            set_bits(&mut data, 15, 1, 1);
+                            if round % 3 != 0 {
+                                set_bits(&mut data, 16, 1, 0);
+                                set_bits(&mut data, 17, 1, 0);
+                                set_bits(&mut data, 26, 4, 0);
+                                set_bits(&mut data, 30, 2, 0b01 + u32::from(round % 2 == 0));
+                                set_bits(&mut data, 32, 2, 0b11);
+                            }
                         }
                     }
                     let bits = if round % 7 == 0 {
@@ -1991,15 +2003,16 @@ mod tests {
                         "{channels} channels, {rate} Hz, round {round}"
                     );
                     assert_eq!(a, b, "{channels} channels, {rate} Hz, round {round}");
-                    if a.iter().any(|&s| s != 0) {
-                        good += 1;
+                    if results.0.is_ok() && a.iter().any(|&s| s != 0) {
+                        good[channels - 1] += 1;
                     } else {
                         bad += 1;
                     }
                 }
             }
         }
-        assert!(good > 1000, "{good} frames with sound, {bad} without");
+        println!("whole frames with sound: {good:?} (mono, stereo), {bad} others");
+        assert!(good.iter().all(|&n| n > 100), "{good:?} {bad}");
     }
 
     fn noise_len(round: usize) -> usize {
@@ -2079,6 +2092,66 @@ mod tests {
                 assert_eq!(many.pos, one.pos);
             }
         }
+    }
+
+    /// The title's own streams with bits turned over, cut off and out of order: a damaged frame, and every frame after
+    /// it, sounds the same with the quick loops as with the plain ones:
+    /// `cargo test --release -p baremetal-formats damaged_saved_streams -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs streams outside the repository"]
+    fn damaged_saved_streams_quick_and_plain() {
+        let dir = baremetal_core::switches::XMA_STREAMS.var().unwrap();
+        let mut noise = Noise(0x510e_527f_ade6_82d1);
+        let (mut whole, mut broken) = ([0; 2], 0);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "xma") {
+                continue;
+            }
+            let data = std::fs::read(&path).unwrap();
+            // Every stream as each kind of voice reads it, not only as its own.
+            for (channels, rate) in [
+                (1, 24_000),
+                (1, 32_000),
+                (1, 44_100),
+                (1, 48_000),
+                (2, 48_000),
+            ] {
+                let mut quick = Decoder::new(channels, rate);
+                let mut plain = quick.clone().with_plain_loops();
+                let mut at = Some(HEADER_BITS + packet(&data, 0).unwrap().first_frame_bit as usize);
+                while let Some(frame) = at.and_then(|bit| read_frame(&data, bit)) {
+                    at = frame.next;
+                    let (mut bytes, mut bits) = (frame.data.clone(), frame.bits);
+                    match noise.below(4) {
+                        0 => {}
+                        1 => bits = noise.below(bits + 1),
+                        _ => {
+                            for _ in 0..1 + noise.below(6) {
+                                let bit = noise.below(bytes.len() * 8);
+                                bytes[bit / 8] ^= 0x80 >> (bit % 8);
+                            }
+                        }
+                    }
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    let results = (
+                        quick.decode(&bytes, bits, &mut a),
+                        plain.decode(&bytes, bits, &mut b),
+                    );
+                    assert_eq!(results.0, results.1);
+                    assert!(a == b, "the samples differ");
+                    if results.0.is_ok() {
+                        whole[channels - 1] += 1;
+                    } else {
+                        broken += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "damaged streams: {whole:?} frames decoded (mono, stereo), {broken} refused; samples the same"
+        );
+        assert!(whole[0] > 0 && broken > 0);
     }
 
     /// The core time of the title's own streams (`BAREMETAL_XMA_STREAMS`, as [`walks_saved_streams`] has them), with the
