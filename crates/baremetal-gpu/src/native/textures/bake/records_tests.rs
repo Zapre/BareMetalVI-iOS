@@ -91,9 +91,16 @@ fn layer(d: &mut Draw, entry: usize, at: usize) -> usize {
 
 /// The same with `mips` levels.
 pub(in crate::native::textures::bake) fn layer_of(d: &mut Draw, entry: usize, at: usize, mips: u32) -> usize {
+    let key = layer_sized(d, entry, at, [SIDE, SIDE], mips);
+    d.s.submit(&[]);
+    key
+}
+
+/// The same with a texture of this width and height, before the submission that reads it.
+fn layer_sized(d: &mut Draw, entry: usize, at: usize, [width, height]: [u32; 2], mips: u32) -> usize {
     let address = d.s.address(at) as u64;
     let swizzle = if mips > 1 { Swizzle::SW_64KB_S } else { Swizzle::LINEAR };
-    let words = [3, 0, 0, 0, SIDE, 0, SIDE, 1 | mips << 16, 28, 1, 0, 0x100 | swizzle.0, 0, 0];
+    let words = [3, 0, 0, 0, width, 0, height, 1 | mips << 16, 28, 1, 0, 0x100 | swizzle.0, 0, 0];
     let key = placed_key(address, &words);
     d.s.t.placed_view(address, key, 1, crate::resource::placed_info(address, &words).unwrap(), true);
     let mut view = [0; 16];
@@ -103,7 +110,6 @@ pub(in crate::native::textures::bake) fn layer_of(d: &mut Draw, entry: usize, at
     crate::descriptor::record(record, View::Placed(false, words, view));
     assert!(d.s.t.host.mirror(record).unwrap());
     d.s.keys.push(key);
-    d.s.submit(&[]);
     key
 }
 
@@ -193,6 +199,40 @@ fn a_layer_read_in_piece_by_piece_is_never_behind() {
             draw(&mut d, mode);
             assert_eq!(d.s.texel(MASK), value, "{mode:?}: the page is composed from an older piece");
         }
+    }
+}
+
+/// More textures the submission reads were written than a sync looks at: the layers are among the first all the same.
+/// What the others show is right a picture later, the page is kept as it was composed.
+#[test]
+fn layers_do_not_wait_behind_what_is_drawn_in_each_picture() {
+    // In what order their keys lie is chance: with so many layers some are always behind.
+    const LAYERS: usize = 100;
+    const BUSY: usize = 600;
+    let (mut d, _) = page_in(MASK + 1 + LAYERS + BUSY);
+    for n in 0..LAYERS {
+        layer_sized(&mut d, MASK + 1 + n, 0x80000 + n * 0x400, [13, 1], 1);
+        write_number(&mut d, n, MASK + 1 + n);
+    }
+    let busy: Vec<_> = (0..BUSY).map(|n| d.s.place(MASK + 1 + LAYERS + n, 0x14000 + n * 0x100)).collect();
+    d.s.rest();
+    // Not placed lately either: such a texture is looked at now and then for a while.
+    for _ in 0..1200 {
+        draw(&mut d, FastMode::On);
+    }
+    let lists = d.lists(crate::native::textures::bake::cloth::tests::NAME, baremetal_backend::resources::DrawCall::Mesh { groups: [1, 1, 1] });
+    // Its layers are named at one submission of eight, and written before any of them.
+    for value in 0x41..0x59 {
+        d.s.memory[0x80000..][..LAYERS * 0x400].fill(value);
+        // Heard of by the sync, after the scan.
+        note(d.s.address(0x80000), LAYERS * 0x400);
+        for &other in &busy {
+            d.s.t.marks.suspects.insert(other, Suspect::Written);
+        }
+        d.s.t.keep_heap_draw_sources_in(lists.iter().flatten().map(|l| &**l), FastMode::On);
+        d.s.submit(&busy);
+        let old = (0..LAYERS).filter(|n| d.s.texel(MASK + 1 + n) != value).count();
+        assert_eq!(old, 0, "the page is composed from the last textures there: {value:x}");
     }
 }
 
@@ -398,3 +438,6 @@ fn the_time_of_a_submission() {
     }
     RECORDS_HERE.set(None);
 }
+
+#[path = "cost_tests.rs"]
+mod cost_tests;

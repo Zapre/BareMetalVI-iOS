@@ -86,6 +86,36 @@ fn an_emptied_entry_is_shown_again_for_every_stage_and_place() {
     }
 }
 
+/// The title copies the record of an emptied texture into the table of its next draw with plain stores: that entry never
+/// showed the texture, and is told apart from an old one all the same.
+#[test]
+fn a_record_copied_while_its_texture_is_emptied_is_shown_at_its_draw() {
+    for mode in [FastMode::Off, FastMode::On] {
+        for on in [false, true] {
+            HERE.set(Some(on));
+            let mut d = Draw::in_heap(1, 200);
+            let (from, to) = (70, 90);
+            let key = real(&mut d, from, TABLE_AT);
+            let access = StageHeapAccess {
+                bounded: vec![StageHeapElem::Table { slot: 1, offset: to as u32, writes: false }],
+                unbounded: false,
+                unbounded_writes: false,
+            };
+            (d.b.ps, d.b.ps_heap_access, d.b.table_entries) = (None, Some(access), vec![(1, 200)]);
+            cover(&mut d, from, key, TABLE_AT);
+            d.s.records[to] = d.s.records[from];
+            assert!(d.s.t.host.mirror(d.s.records[to].as_ptr() as u64).unwrap());
+            assert_eq!(d.s.shown(to), 0, "the host has no texture for it");
+            draw(&mut d, mode);
+            assert_eq!(d.s.shown(to) != 0, on, "{mode:?}: the switch is {on}");
+            if on {
+                assert_eq!(d.s.texel(to), 0x11, "{mode:?}: filled from the title's memory");
+            }
+            HERE.set(None);
+        }
+    }
+}
+
 #[test]
 fn the_bits_of_64_entries_from_any_on() {
     let mut e = crate::native::list::EmptiedEntries::default();

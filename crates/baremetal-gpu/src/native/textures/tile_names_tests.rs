@@ -567,3 +567,28 @@ fn a_tile_over_a_layer_that_is_still_named() {
     c.t.host.release_resource(layer);
     c.t.texture_released(layer);
 }
+
+/// What a submission with a picture's eight tile copies takes, and one of the pictures after it, with and without them
+/// being known: `cargo test --release -p baremetal-gpu the_time_of_the_tiles -- --ignored --nocapture`.
+#[test]
+#[ignore = "a time, not a check"]
+fn the_time_of_the_tiles() {
+    let _retained = retained::force(false);
+    for (what, reads) in [("off", Reads::Often), ("on", Reads::of("compute 947b28df8f05e62f"))] {
+        let mut c = Cells::new(SOURCES[0], reads, Mode::On);
+        c.fill(0x22, Fill::Read);
+        c.view();
+        c.rest(20);
+        let (mut with, mut without) = (Vec::new(), Vec::new());
+        for i in 0..400 {
+            c.picture += 1;
+            let lists: Vec<_> = if i % 8 == 0 { (0..8).map(|n| c.stored_copy(2 + n)).collect() } else { Vec::new() };
+            let start = std::time::Instant::now();
+            c.submit(&lists);
+            if lists.is_empty() { &mut without } else { &mut with }.push(start.elapsed());
+        }
+        with.sort_unstable();
+        without.sort_unstable();
+        println!("TIME tiles {what}: with eight copies {:?}, the submissions after {:?}", with[25], without[175]);
+    }
+}
