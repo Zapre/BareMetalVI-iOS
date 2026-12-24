@@ -388,3 +388,6 @@ fn the_time_of_a_submission() {
     }
     RECORDS_HERE.set(None);
 }
+
+#[path = "cost_tests.rs"]
+mod cost_tests;
