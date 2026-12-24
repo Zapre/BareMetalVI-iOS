@@ -6,6 +6,7 @@
 Each unit must be changed in each form it comes in, at the one place, and be its source again with the added lines taken
 out; every unit that is not what the change was made for must be refused. Exit code 1 if not.
 """
+import re
 import sys
 from pathlib import Path
 
@@ -25,10 +26,15 @@ TURN_BY = 'x1 = h_vmulss(x1, sldx32(H(0x146159bd0ull))); xh1 = xz();'
 CALL = '{ r4 -= 8; p_st64((u8*)r4, (u64)H(0x144b4fd38ull)); do { c->r[1]=r1; c->x[0]=x0; c->x[1]=x1; c->x[2]=x2; } while (0); f_43bebf0(c); RELOAD(); }'
 TURN = [HEAD.format('f_4b4fc60'), 'x1 = a_ldx32(H(0x14abbef4cull)); xh1 = xz();', 'sst128((u8*)(r9 + (u64)(s64)0ll), x2);', TURN_BY,
         'sst128((u8*)(r8 + (u64)(s64)0ll), x0);', CALL, 'x0 = sld128((u8*)(r7 + (u64)(s64)0ll)); xh0 = xz();', *END]
+# The direction somebody keeps: the product, its spreading, and its use far behind it.
+AIM_BY = 'x0 = h_vmulss(x9, x0); xh0 = xz();'
+AIM = [HEAD.format('f_2c8fe70'), 'L_142c9010b:;', 'x0 = a_ldx32(H(0x14abbef4cull)); xh0 = xz();', 'x1 = h_vaddss(x0, x0); xh1 = xz();', AIM_BY,
+       '{ X128 t = h_bcd(x0); x0 = t; xh0 = xz(); }', *['x10 = h_vmulps(x4, x4); xh10 = xz();'] * 50, 'x2 = sld128((u8*)(r6 + (u64)(s64)12608ll)); xh2 = xz();',
+       'x3 = h_vsubps(x1, x2); xh3 = xz();', 'x0 = h_fma_ps(x3, x0, x2, 0, 0); xh0 = xz();', *END]
 # Another function of the unit with the same product: only the named function may be changed.
-OTHER = [HEAD.format('f_1030400'), WAY, TURN_BY, *END]
+OTHER = [HEAD.format('f_1030400'), WAY, TURN_BY, AIM_BY, *END]
 TOP = ['#define IMAGE_BASE 0x140000000ull', '#include "rt.h"', 'void f_1030400(Cpu *c);']
-CASES = {'tu_00037.c': (SMOOTH, 'SP_WHOLE_WAY();', WAY), 'tu_00205.c': (TURN, 'SP_WHOLE_TURN();', TURN_BY)}
+CASES = {'tu_00037.c': (SMOOTH, 'SP_WHOLE_WAY();', WAY), 'tu_00205.c': (TURN, 'SP_WHOLE_TURN();', TURN_BY), 'tu_00118.c': (AIM, 'SP_WHOLE_AIM();', AIM_BY)}
 
 
 def result(unit, lines):
@@ -62,8 +68,9 @@ def main():
     for unit, (body, added, product) in CASES.items():
         part = S.UNITS[unit][0]
         whole = [*TOP, *body, *OTHER]
-        forms = {'the lifter\'s': whole, 'tighten.py\'s': swap(whole, 'sldx32(H(0x146', 'k_ldx32(H(0x146'),
-                 'hot_patch.py\'s': swap(swap(whole, 'sldx32(H(0x146', 'hp_ldx32(H(0x146'), ' = sld128(', ' = hp_ld128(')}
+        tight = [l.replace('sldx32(H(0x146', 'k_ldx32(H(0x146') for l in whole]
+        hot = [l.replace('sldx32(H(0x146', 'hp_ldx32(H(0x146').replace(' = sld128(', ' = hp_ld128(') for l in whole]
+        forms = {'the lifter\'s': whole, 'tighten.py\'s': tight, 'hot_patch.py\'s': hot}
         for name, lines in forms.items():
             new, why = result(unit, lines)
             if new is None:
@@ -72,7 +79,8 @@ def main():
             good += 1
             out = new.split('\n')
             at = [i for i, l in enumerate(out) if l == added]
-            first = next(i for i, l in enumerate(out) if l.startswith('x1 = h_vmulss('))
+            body_product = next(l for l in lines if re.search(r'x\d = h_vmulss\(', l))
+            first = next(i for i, l in enumerate(out) if l == body_product)
             if len(at) != 1 or at[0] != first + 1:
                 failed.append(f'{unit}, {name} form: the line is not behind the product of the named function, once')
             if out[1:4] != ['#include "rt.h"', f'#define {part} 1', '/* the header */']:
@@ -83,9 +91,11 @@ def main():
                 failed.append(f'{unit}, {name} form: changed a second time')
         bad = {
             'the product twice in the function': after(whole, product, [product]),
-            'no product': [*TOP, *cut(body, '0x146'), *OTHER],
-            'another constant': [*TOP, *swap(body, 'cull)', 'eull)'), *OTHER] if unit == 'tu_00037.c' else [*TOP, *swap(body, '9bd0ull', '9bd4ull'), *OTHER],
-            'the product in another register': [*TOP, *swap(body, 'x1 = h_vmulss(', 'x5 = h_vmulss('), *OTHER],
+            'no product': [*TOP, *cut(body, product), *OTHER],
+            'another rate': [*TOP, *swap(body, *{'tu_00037.c': ('d84cull)', 'd84eull)'), 'tu_00205.c': ('9bd0ull', '9bd4ull'),
+                                                 'tu_00118.c': ('vmulss(x9', 'vmulss(x8')}[unit]), *OTHER],
+            'the product in another register': [*TOP, *swap(body, product[:5] + 'h_vmulss(', 'x5 = h_vmulss('), *OTHER],
+            'a way in between the product and its use': after(whole, product, ['L_140000001:;']),
             'the function missing': [*TOP, *OTHER],
             'no include': cut(whole, '#include "rt.h"'),
         }
@@ -96,6 +106,14 @@ def main():
                 'the share used before it is spread': after(cut(whole, 'h_fma_ps(x1'), 'h_vsubps(x0, x2)', ['x3 = h_fma_ps(x1, x3, x2, 0, 0); xh3 = xz();']),
                 'the uses far behind': after(whole, product, ['r0 = r0;'] * 6),
                 'another value in the register before its use': after(whole, product, ['x1 = h_vxorps(x1, x1); xh1 = xz();']),
+            })
+        elif unit == 'tu_00118.c':
+            bad.update({
+                'the product not spread over the four floats': cut(whole, 'h_bcd(x0)'),
+                'the product not the share of the way': swap(whole, 'h_fma_ps(x3, x0, x2, 0, 0)', 'h_fma_ps(x0, x3, x2, 0, 0)'),
+                'the use far behind': after(whole, product, ['r0 = r0;'] * 8),
+                'another value in the register before it is spread': after(whole, product, ['x0 = h_vxorps(x0, x0); xh0 = xz();']),
+                'another value in the register before its use': after(whole, 'h_bcd(x0)', ['{ X128 t = h_bcd(x1); x0 = t; xh0 = xz(); }']),
             })
         else:
             bad.update({

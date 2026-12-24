@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The two functions step_patch.py changes, before and after, beside the title's own x86-64 code, on this PC (x86-64
+"""The three functions step_patch.py changes, before and after, beside the title's own x86-64 code, on this PC (x86-64
 Windows).
 
     python tools/lift-win/check/step_check.py --units <folder> [--units <folder> ...] <units after> <image.exe> <work folder>
@@ -7,11 +7,11 @@ Windows).
 
 --units    the folders step_patch.py was given, in its order: a unit before the change is the last one among them.
 --runtime  the folder with rt.h and rt_vec.h that go with the units. This checkout's by default.
---dylib    the finished library built from the changed units: the arm64 code of the two functions and of the two below
+--dylib    the finished library built from the changed units: the arm64 code of the three functions and of the two below
            them is taken out of it, written as C instruction by instruction (a64run.py's reading), and run as one more
            side, which must give the changed lifted C's results. So what is compared is what ships.
 
-Takes the lifted C of the two functions from both sides and of the two below them that run as themselves, builds
+Takes the lifted C of the three functions from both sides and of the two below them that run as themselves, builds
 step_check.c around them and runs it; step_check.c says what is compared. Given the same folder for both sides it must
 fail: the unchanged code never comes to rest at long steps.
 
@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
 CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
-CHANGED = {'tu_00037.c': ['102ffa0'], 'tu_00205.c': ['4b4fc60']}      # taken from both sides
+CHANGED = {'tu_00037.c': ['102ffa0'], 'tu_00205.c': ['4b4fc60'], 'tu_00118.c': ['2c8fe70']}  # taken from both sides
 SHARED = {'tu_00228.c': ['5305350'], 'tu_00183.c': ['43bebf0']}       # run as themselves on both
 START = re.compile(r'^__attribute__\(\(noinline\)\) void f_([0-9a-f]+)\(Cpu \*c\) \{', re.M)
 
@@ -77,7 +77,7 @@ def main():
         forms += [l for l in head if l not in forms]
         text += found.values()
     called = sorted(set(re.findall(r'\bf_[0-9a-f]+(?=\(c\))', '\n'.join(text))))
-    header = '#define SP_SMOOTH_UNIT 1\n#define SP_TURN_UNIT 1\n' + (HERE.parent / 'step_patch.h').read_text(encoding='utf-8')
+    header = '#define SP_SMOOTH_UNIT 1\n#define SP_TURN_UNIT 1\n#define SP_AIM_UNIT 1\n' + (HERE.parent / 'step_patch.h').read_text(encoding='utf-8')
     (a.work / 'functions.h').write_text('\n'.join([*protos, *(f'void {n}(Cpu *c);' for n in called), *forms, header, *text]), encoding='utf-8')
     (a.work / 'rt.h').write_bytes((a.runtime / 'rt.h').read_bytes() + (a.runtime / 'rt_vec.h').read_bytes())
     compat = RECOMP / 'tests' / 'win-compat'
@@ -94,7 +94,7 @@ def main():
 
 
 def arm_side(a):
-    """Writes and compiles arm.c, the library's arm64 code of the four functions as C; returns what the build of
+    """Writes and compiles arm.c, the library's arm64 code of the five functions as C; returns what the build of
     step_check.c needs for it."""
     sys.path.insert(0, str(HERE))
     import a64run as A

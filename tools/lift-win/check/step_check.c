@@ -1,10 +1,10 @@
-/* step_check.c: the two functions step_patch.py changes, three ways on this PC: the title's own x86-64 code, its
+/* step_check.c: the three functions step_patch.py changes, three ways on this PC: the title's own x86-64 code, its
  * lifted C (b_*), and the lifted C after step_patch.py (a_*). step_check.py takes the lifted C from the unit folders,
  * builds this file around it and runs it.
  *
  *   step_check <image.exe> <cases> <seed> [<library>]
  *
- * The image is laid out as the loader maps it, wherever there is room. The functions the two call are models here, the
+ * The image is laid out as the loader maps it, wherever there is room. The functions they call are models here, the
  * same for all three sides (in the title's code their first bytes become a jump to the model), except f_5305350 and
  * f_43bebf0, which call nothing and run as themselves.
  *
@@ -29,7 +29,18 @@
  *                        from the line. Before and in the title's code it passes the line from 101 ms on and never
  *                        settles from 200 ms on; after, it is on the line with the first frame from 100 ms on.
  *
- * WHAT SHIPS (built with -DARM_SIDE; step_check.py --dylib): the arm64 code of the two functions and of the two below
+ * THE DIRECTION SOMEBODY KEEPS, f_2c8fe70. A case sets up the kept direction, what the models answer (where somebody
+ * looks and goes, how fast he turns, which of the two rates) and the step.
+ *
+ * aim own      as above, to 1 part in 10,000: the estimate is used in every case. A direction of nearly no length
+ *              before it is made one long says nothing and is counted apart.
+ * aim same     after against before, bit for bit, whenever rate * step is 1 or less.
+ * aim whole    beyond it, for somebody who does not turn (the goal is turned ahead by the step): bit for bit the
+ *              direction the code before gives at the step where the rate times it is 1; the speed kept beside it is
+ *              the code's before at the same step. And for everybody the direction is the goal, worked out here.
+ * aim rest     frames in a row with one goal: how far the kept direction is from it.
+ *
+ * WHAT SHIPS (built with -DARM_SIDE; step_check.py --dylib): the arm64 code of the three functions and of the two below
  * them, out of the finished library, written as C instruction by instruction (a64run.py's reading) and run as one more
  * side in every case and frame above. It must make the calls and give the bytes of the changed lifted C. */
 #define WIN32_LEAN_AND_MEAN
@@ -166,6 +177,45 @@ void f_5f40770(Cpu *c) { answer(c, cosf(c->x[0].f[0])); }   /* the executable's 
 void f_5f407b0(Cpu *c) { answer(c, sinf(c->x[0].f[0])); }
 void f_2e5b80(Cpu *c) { n_2e5b80((u32)c->r[1], c->r[2]); leave(c, c->r[0]); }
 
+/* ---- the direction somebody keeps: its models ---- */
+#define F_AIM 0x142c8fe70ull
+#define AIM_SZ 0x3800
+#define AIM_AT 0x3140
+#define AIM_SPEED 0x3150
+static u8 *aimer, *aim_kept, *aim_result[5];
+static _Alignas(64) u8 rider[0x100], turner[0x40];
+static struct { float looks[4], goes[4], between[4], slope[4], turning[4], pace; u8 leads, slow; } V;
+static void o_2789530(u64 who, u64 out, u64 other) { note(31, who - (u64)rider, other); memcpy((void *)out, V.looks, 16); }
+static void o_2c95060(u64 who, u64 out) { note(32, who - (u64)rider, 0); memcpy((void *)out, V.goes, 16); }
+static void o_2c97cd0(u64 out, u64 a, u64 b, float by) {
+  note(33, M64(a) ^ M64(b), (M64(a + 8) ^ M64(b + 8)) + M32(&by));
+  memcpy((void *)out, V.between, 16);
+}
+static u64 o_9629a0(u64 who) { note(34, who - (u64)rider, 0); return V.leads; }
+static float o_2789570(u64 who, u64 other) { note(35, who - (u64)rider, other); return V.pace; }
+static void o_24cbe00(u64 from, u64 out) { note(36, from - (u64)seat, 0); memcpy((void *)out, V.slope, 16); }
+static u64 o_2c98330(u64 who) { note(37, who - (u64)rider, 0); return V.slow; }
+static u64 o_4e63d10(u32 id) { note(38, id, 0); return (u64)turner; }
+static void o_4fe4920(u64 at, u64 out) { note(39, at - (u64)turner, 0); memcpy((void *)out, V.turning, 16); }
+static void z_2789530(u64 a, u64 b, u64 d) { o_2789530(a, b, d); }
+static void z_2c95060(u64 a, u64 b) { o_2c95060(a, b); }
+static void z_2c97cd0(u64 a, u64 b, u64 d, float by) { o_2c97cd0(a, b, d, by); }
+static u64 z_9629a0(u64 a) { return o_9629a0(a); }
+static float z_2789570(u64 a, u64 b) { return o_2789570(a, b); }
+static void z_24cbe00(u64 a, u64 b) { o_24cbe00(a, b); }
+static u64 z_2c98330(u64 a) { return o_2c98330(a); }
+static u64 z_4e63d10(u32 id) { return o_4e63d10(id); }
+static void z_4fe4920(u64 a, u64 b) { o_4fe4920(a, b); }
+void f_2789530(Cpu *c) { o_2789530(c->r[1], c->r[2], c->r[8]); leave(c, c->r[0]); }
+void f_2c95060(Cpu *c) { o_2c95060(c->r[1], c->r[2]); leave(c, c->r[0]); }
+void f_2c97cd0(Cpu *c) { o_2c97cd0(c->r[1], c->r[2], c->r[8], c->x[3].f[0]); leave(c, c->r[0]); }
+void f_9629a0(Cpu *c) { leave(c, o_9629a0(c->r[1])); }
+void f_2789570(Cpu *c) { answer(c, o_2789570(c->r[1], c->r[2])); }
+void f_24cbe00(Cpu *c) { o_24cbe00(c->r[1], c->r[2]); leave(c, c->r[0]); }
+void f_2c98330(Cpu *c) { leave(c, o_2c98330(c->r[1])); }
+void f_4e63d10(Cpu *c) { leave(c, o_4e63d10((u32)c->r[1])); }
+void f_4fe4920(Cpu *c) { o_4fe4920(c->r[1], c->r[2]); leave(c, c->r[0]); }
+
 #include "functions.h"
 
 #ifdef ARM_SIDE
@@ -177,6 +227,7 @@ static u64 arm_guard = 0x5ca1ab1e0badc0deull, arm_runs;
 void a64_enter(u64 sp);
 void m_f_102ffa0(Cpu *c);
 void m_f_4b4fc60(Cpu *c);
+void m_f_2c8fe70(Cpu *c);
 void a64_stop(const char *why) { printf("the arm64 code stopped: %s\n", why); fflush(stdout); ExitProcess(3); }
 void a64_divide(void) { a64_stop("a division"); }
 static int arm_map(const char *path) {
@@ -198,7 +249,9 @@ static const struct { u32 rva; void *to; } MODELS[] = {
   {0x4da6540, x_4da6540}, {0x50e1520, x_50e1520}, {0x501bbd0, x_501bbd0}, {0x351aad0, x_351aad0}, {0x3515630, x_3515630}, {0x4de7c70, x_4de7c70},
   {0x1913f0, x_1913f0}, {0x4dc3790, x_4dc3790}, {0x4dd7540, x_4dd7540}, {0x501bf10, x_501bf10}, {0x4eaa5a0, x_4eaa5a0}, {0x103ba50, x_103ba50},
   {0x4dd11b0, y_4dd11b0}, {0x4b4fda0, y_4b4fda0}, {0x4d9f7c0, y_4d9f7c0}, {0x4ecfea0, y_4ecfea0}, {0x4edcc50, y_4edcc50}, {0x5f40770, y_cosf},
-  {0x5f407b0, y_sinf}, {0x2e5b80, y_2e5b80}};
+  {0x5f407b0, y_sinf}, {0x2e5b80, y_2e5b80},
+  {0x2789530, z_2789530}, {0x2c95060, z_2c95060}, {0x2c97cd0, z_2c97cd0}, {0x9629a0, z_9629a0}, {0x2789570, z_2789570}, {0x24cbe00, z_24cbe00},
+  {0x2c98330, z_2c98330}, {0x4e63d10, z_4e63d10}, {0x4fe4920, z_4fe4920}};
 
 static int map(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -218,10 +271,11 @@ static int map(const char *path) {
     memcpy(IMG + at, file + from, held < room ? held : room);
   }
   free(file);
-  /* The code these checks are for: the smoothing's first bytes, and its 18. */
+  /* The code these checks are for: the first bytes of each, and the rates. */
   static const u8 head[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00};
   static const u8 turn[] = {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xc0, 0x00, 0x00, 0x00};
-  if (memcmp(G(F_SMOOTH), head, sizeof head) || *(float *)G(0x14615d84cull) != 18.0f || memcmp(G(F_TURN), turn, sizeof turn) ||
+  static const u8 aim[] = {0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00};
+  if (memcmp(G(F_AIM), aim, sizeof aim) || *(float *)G(0x146159bd4ull) != 2.0f || memcmp(G(F_SMOOTH), head, sizeof head) || *(float *)G(0x14615d84cull) != 18.0f || memcmp(G(F_TURN), turn, sizeof turn) ||
       *(float *)G(0x146159bd0ull) != 10.0f) { printf("the image is another version\n"); return 0; }
   for (u32 i = 0; i < sizeof MODELS / sizeof *MODELS; i++) {
     u8 *p = IMG + MODELS[i].rva;                       /* mov rax, model; jmp rax */
@@ -567,6 +621,165 @@ static void turn_rest(void) {
   }
 }
 
+/* ---- the direction somebody keeps ---- */
+static void aim_start(int s) { side = s; ncalls[s] = 0; memcpy(aimer, aim_kept, AIM_SZ); }
+static void aim_own(int s) {
+  aim_start(s);
+  ((void (*)(void *))G(F_AIM))(aimer);
+  memcpy(aim_result[s], aimer, AIM_SZ);
+}
+static void aim_lifted(int s, void (*f)(Cpu *)) {
+  static Cpu c;
+  aim_start(s);
+  for (int i = 0; i < 16; i++) { c.r[i] = 0x0303030303030303ull * (u64)(i + 5); memset(&c.x[i], 0x30 + i, 16); memset(&c.xh[i], 0, 16); }
+  u64 top = (u64)(stack + STACK_SZ - 0x400);
+  c.r[4] = top - 8; M64(c.r[4]) = 0x140001000ull;
+  c.r[1] = (u64)aimer;
+  Cpu was = c;
+  f(&c);
+  CHECK(c.r[4] == top && c.r[3] == was.r[3] && c.r[6] == was.r[6] && c.r[7] == was.r[7] && !memcmp(&c.x[6], &was.x[6], 9 * 16),
+        "aim, side %d: the registers a call keeps are not kept", s);
+  memcpy(aim_result[s], aimer, AIM_SZ);
+}
+static const float *aim_of(int s) { return (const float *)(aim_result[s] + AIM_AT); }
+static float aim_apart(const float *a, const float *b) {
+  float m = 0;
+  for (int i = 0; i < 4; i++) m = fmaxf(m, fabsf(a[i] - b[i]));
+  return m;
+}
+/* Everything but the direction, bit for bit. */
+static int aim_else(int a, int b) {
+  return !memcmp(aim_result[a], aim_result[b], AIM_AT) && !memcmp(aim_result[a] + AIM_AT + 16, aim_result[b] + AIM_AT + 16, AIM_SZ - AIM_AT - 16);
+}
+static int unit(double *v) {
+  double l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (l < 1e-3) return 0;
+  for (int i = 0; i < 3; i++) v[i] /= l;
+  return 1;
+}
+/* Where the direction goes, worked out from what the models answer: between where he looks and goes, no steeper than
+ * 0.3, one long, turned ahead by two steps of his turning. 0 when it has nearly no length. */
+static int aim_goal(float step, double *g) {
+  int goes = V.goes[0] != 0 || V.goes[1] != 0 || V.goes[2] != 0;
+  double at[3], a = 2.0 * step * V.turning[2];
+  for (int i = 0; i < 2; i++) at[i] = goes ? (V.looks[i] + V.between[i]) * 0.5 : V.looks[i];
+  at[2] = fmin(fmax(V.slope[2], -0.3), 0.3);
+  if (at[0] * at[0] + at[1] * at[1] + at[2] * at[2] < 1e-4 || !unit(at)) return 0;
+  g[0] = at[0] * cos(a) - at[1] * sin(a); g[1] = at[0] * sin(a) + at[1] * cos(a); g[2] = at[2];
+  return 1;
+}
+static void aim_set(void) {
+  for (u32 i = 0; i < AIM_SZ; i += 8) M64(aim_kept + i) = rnd() * 0x9e3779b97f4a7c15ull;
+  M64(aim_kept + 0xb0) = (u64)rider;
+  M32(rider + 0x9c) = 0x60007;
+  float a = within(-3.1f, 3.1f), b = below(3) ? a + within(-0.6f, 0.6f) : within(-3.1f, 3.1f), c = below(2) ? a : a + within(-3.1f, 3.1f);
+  float *v = (float *)(aim_kept + AIM_AT);
+  heading_dir(c, v); v[2] = within(-0.3f, 0.3f);
+  *(float *)(aim_kept + AIM_SPEED) = within(0, 9);
+  memset(&V, 0, sizeof V);
+  heading_dir(a, V.looks); heading_dir(b, V.goes); heading_dir((a + b) * 0.5f, V.between);
+  if (below(4) == 0) memset(V.goes, 0, 16);
+  V.slope[2] = within(-0.5f, 0.5f);
+  V.turning[2] = below(2) ? 0 : within(-4, 4);
+  V.pace = below(4) ? within(0, 3.5f) : 0;
+  V.leads = (u8)below(2); V.slow = below(3) == 0;
+}
+
+static void aim_cases(u64 n, float tenth) {
+  static const float often[] = {0.0f, 1.0f / 60, 1.0f / 30, 1.0f / 15, 0.0999f, 0.1f, 0.1001f, 0.101f, 0.112f, 0.15f, 0.2f, 0.25f, 0.45f, 0.6f};
+  u64 over = 0, changed = 0, apart = 0, still = 0, exact = 0;
+  for (u64 i = 0; i < n; i++) {
+    aim_set();
+    float step = below(3) ? often[below(sizeof often / sizeof *often)] : within(0.0f, 0.3f);
+    if (below(12) == 0) { u32 b = M32(&tenth) + below(5) - 2; step = *(float *)&b; }
+    volatile float share = step * (V.slow ? 2.0f : 10.0f);
+    double g[3], went[3], whole_way = share > 1.0f ? 1.0 : share;
+    const float *was = (const float *)(aim_kept + AIM_AT);
+    int has = aim_goal(step, g), plain = has;
+    *(float *)STEP = step;
+    aim_own(0);
+    aim_lifted(1, b_f_2c8fe70);
+    aim_lifted(2, a_f_2c8fe70);
+#ifdef ARM_SIDE
+    aim_lifted(4, m_f_2c8fe70);
+    arm_runs++;
+    CHECK(same_calls(2, 4) && !memcmp(aim_result[2], aim_result[4], AIM_SZ), "aim case %llu: the library's arm64 code is not the changed lifted C (step %g)", i, step);
+#endif
+    CHECK(same_calls(0, 1) && same_calls(1, 2) && ncalls[0] == (V.goes[0] == 0 && V.goes[1] == 0 ? 9u : 10u), "aim case %llu: other calls (%u, %u, %u)", i, ncalls[0], ncalls[1], ncalls[2]);
+    CHECK(aim_else(0, 1) && aim_else(1, 2), "aim case %llu: more than the direction differs (step %g)", i, step);
+    /* own: the length before it is made one long, by the title's share without a limit. */
+    double before[3] = {0};
+    if (has) for (int k = 0; k < 3; k++) before[k] = was[k] + (double)share * (g[k] - was[k]);
+    plain = has && before[0] * before[0] + before[1] * before[1] + before[2] * before[2] > 1e-3;
+    if (plain) CHECK(aim_apart(aim_of(0), aim_of(1)) <= 1e-4f, "aim case %llu: the lifted code differs from the title's (step %g)", i, step);
+    else apart++;
+    exact += !memcmp(aim_of(0), aim_of(1), 16);
+    if (!(share > 1.0f)) {
+      CHECK(!memcmp(aim_of(1), aim_of(2), 16), "aim case %llu: the change differs where it must not (step %g)", i, step);
+    } else {
+      over++;
+      changed += memcmp(aim_of(1), aim_of(2), 16) != 0;
+      if (V.turning[2] == 0) {
+        *(float *)STEP = V.slow ? 0.5f : tenth;
+        aim_lifted(3, b_f_2c8fe70);
+        CHECK(!memcmp(aim_of(2), aim_of(3), 16), "aim case %llu: at step %g the change is not what the code gives at the whole way", i, step);
+        still++;
+      }
+    }
+    for (int k = 0; k < 3; k++) went[k] = was[k] + whole_way * (g[k] - was[k]);
+    if (has && went[0] * went[0] + went[1] * went[1] + went[2] * went[2] > 1e-3 && unit(went))
+      for (int k = 0; k < 3; k++) CHECK(fabs(aim_of(2)[k] - went[k]) < 2e-4, "aim case %llu: float %d is %g, not %g (step %g)", i, k, aim_of(2)[k], went[k], step);
+  }
+  printf("aim: %llu cases; own: lifted as the title's code within 1 in 10,000 (bit for bit in %llu), %llu of nearly no length left out\n", n, exact, apart);
+  printf("aim whole: %llu cases with rate * step over 1, %llu of them not turning; the change gives another direction in %llu\n", over, still, changed);
+  CHECK(over > n / 6 && changed > over / 2 && still > over / 4 && apart < n / 20, "too few cases reach the direction (%llu, %llu)", over, changed);
+}
+
+static void aim_rest(void) {
+  static const int ms[] = {16, 33, 67, 100, 101, 112, 150, 200, 225, 250};
+  enum { FRAMES = 40 };
+  printf("aim rest: how far the direction is from its goal, in degrees (it starts 40 away), after frames 1, 2, 3 and %d\n", FRAMES);
+  printf("  step ms   the title's code                    before the change                   after the change\n");
+  for (u32 m = 0; m < sizeof ms / sizeof *ms; m++) {
+    float step = (float)ms[m] / 1000.0f, goal = 0.6f, away[3][4], v[4][4], line[4];
+    volatile float share = step * 10.0f;
+    int alike_before = 1;
+    heading_dir(goal, line);
+    for (int s = 0; s < 4; s++) heading_dir(goal + 0.6981317f, v[s]);
+    for (int f = 0; f < FRAMES; f++) {
+      for (int s = 0; s < 4; s++) {
+        if (s == 3) {
+#ifndef ARM_SIDE
+          break;
+#endif
+        }
+        aim_set();
+        memset(V.goes, 0, 16); memcpy(V.looks, line, 16); V.slope[2] = 0; V.turning[2] = 0; V.slow = 0;
+        memcpy(aim_kept + AIM_AT, v[s], 16);
+        *(float *)STEP = step;
+        if (s == 0) aim_own(0); else if (s < 3) aim_lifted(s, s == 1 ? b_f_2c8fe70 : a_f_2c8fe70);
+#ifdef ARM_SIDE
+        else { aim_lifted(4, m_f_2c8fe70); arm_runs++; }
+#endif
+        memcpy(v[s], aim_of(s == 3 ? 4 : s), 16);
+        if (s < 3 && (f < 3 || f == FRAMES - 1)) away[s][f < 3 ? f : 3] = fabsf(turned(atan2f(-v[s][0], v[s][1]) - goal)) * 57.29578f;
+      }
+      alike_before &= !memcmp(v[1], v[2], 16);
+#ifdef ARM_SIDE
+      CHECK(!memcmp(v[2], v[3], 16), "aim, %d ms, frame %d: the library's arm64 code is not the changed lifted C", ms[m], f);
+#endif
+    }
+    printf("  %7d ", ms[m]);
+    for (int s = 0; s < 3; s++) printf("  %8.3f %8.3f %8.3f %8.3f", away[s][0], away[s][1], away[s][2], away[s][3]);
+    printf("\n");
+    CHECK(fabsf(away[0][3] - away[1][3]) < 0.1f, "aim, %d ms: the lifted code does not follow the title's", ms[m]);
+    if (share <= 1.0f) CHECK(alike_before, "aim, %d ms: the change differs below the whole way", ms[m]);
+    else for (int f = 0; f < 4; f++) CHECK(away[2][f] < 0.1f, "aim, %d ms: after the change the direction is not at its goal", ms[m]);
+    if (ms[m] >= 200) CHECK(away[0][3] > 5.0f && away[1][3] > 5.0f, "aim, %d ms: the title's code settled", ms[m]);
+    if (ms[m] >= 67 && ms[m] <= 150) CHECK(away[0][3] < 0.1f, "aim, %d ms: the title's code did not settle", ms[m]);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) { printf("step_check <image.exe> <cases> <seed> [<library>]\n"); return 2; }
   u64 n = strtoull(argv[2], 0, 10);
@@ -578,6 +791,8 @@ int main(int argc, char **argv) {
   stack = VirtualAlloc(0, STACK_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   person = _aligned_malloc(PERSON_SZ, 64); kept = _aligned_malloc(PERSON_SZ, 64);
   for (int s = 0; s < 5; s++) result[s] = _aligned_malloc(PERSON_SZ, 64);
+  aimer = _aligned_malloc(AIM_SZ, 64); aim_kept = _aligned_malloc(AIM_SZ, 64);
+  for (int s = 0; s < 5; s++) aim_result[s] = _aligned_malloc(AIM_SZ, 64);
   M64(first + 0x10b8) = (u64)second;
   float whole = whole_step();
   volatile float below_it = nextafterf(whole, 0) * 18.0f;
@@ -590,8 +805,10 @@ int main(int argc, char **argv) {
   CHECK(tenth > 0.0999f && tenth < 0.1001f, "no step is the whole turn");
   turn_cases(n / 4 + 1, tenth);
   turn_rest();
+  aim_cases(n / 2 + 1, tenth);
+  aim_rest();
 #ifdef ARM_SIDE
-  printf("what ships: the library's arm64 code of both functions ran in %llu cases and frames beside the changed lifted C\n", arm_runs);
+  printf("what ships: the library's arm64 code of the three functions ran in %llu cases and frames beside the changed lifted C\n", arm_runs);
 #endif
   printf("%llu checks, %llu failed\n", checks, bad);
   return bad != 0;

@@ -870,7 +870,7 @@ def translate(dl, name, code, unknown, cost):
         far = re.fullmatch(r'(.*)\.thunk\.\d+', n)     # the linker's island to a far function: x16 and a branch
         if far and at == t:
             n, at = far[1], t
-        elif far and dl.island(t) is not None:          # a later island behind the same name: read where it goes
+        elif at != t and dl.island(t) is not None:      # one behind another's name, an island's or a function's
             to = dl.island(t)
             n, at = owner(dl, to)
             far, t = None, to

@@ -6,7 +6,7 @@
 --units   folders with the lift's tu_*.c. A file in a later folder stands in for the one of the same name in an earlier
           one, as in rebuild.py: give the folders of the other patches after the lift's own.
 
-Writes the two changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out
+Writes the three changed units into the out folder and nothing else; rebuild.py takes them with a last --units <out
 folder>. A unit may be the lifter's, tighten.py's or hot_patch.py's. What changes is in step_patch.h, how it was checked
 in check/step_check.py. A library built with them exports rt_step_most_ms; the host asks only such a library for a step
 of the world over 100 ms (BAREMETAL_WORLD_STEP_MS).
@@ -27,27 +27,31 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-# unit: (the part of step_patch.h it needs, {function: [(anchor, the lines that must follow it, the line to add)]}).
+# unit: (the part of step_patch.h it needs, {function: [(anchor, the lines that must follow it, the line to add, the
+# register, how far behind the anchor the last of those lines may be)]}).
 # The anchor is the whole line that works out the rate times the step; the access helper's name differs between the
-# forms of a unit. What follows it: the lines that use its value, in their order, with no other value put into x1
-# before the last of them.
+# forms of a unit. What follows it: the lines that use its value, in their order, with no other value put into its
+# register before the last of them, and no way into or out of the lines between.
 UNITS = {
     'tu_00037.c': ('SP_SMOOTH_UNIT', {
         'f_102ffa0': [(r'x1 = h_vmulss\(x0, \w+\(H\(0x14615d84cull\)\)\); xh1 = xz\(\);',
                        [r'\{ X128 t = h_bcd\(x1\); x1 = t; xh1 = xz\(\); \}', r'x3 = h_fma_ps\(x1, x3, x2, 0, 0\); xh3 = xz\(\);'],
-                       'SP_WHOLE_WAY();')]}),
+                       'SP_WHOLE_WAY();', 'x1', 6)]}),
     'tu_00205.c': ('SP_TURN_UNIT', {
         'f_4b4fc60': [(r'x1 = h_vmulss\(x1, \w+\(H\(0x146159bd0ull\)\)\); xh1 = xz\(\);',
                        [r'\{ r4 -= 8; .*\bc->x\[1\]=x1; .*\bf_43bebf0\(c\); .*'],
-                       'SP_WHOLE_TURN();')]}),
+                       'SP_WHOLE_TURN();', 'x1', 6)]}),
+    'tu_00118.c': ('SP_AIM_UNIT', {
+        'f_2c8fe70': [(r'x0 = h_vmulss\(x9, x0\); xh0 = xz\(\);',
+                       [r'\{ X128 t = h_bcd\(x0\); x0 = t; xh0 = xz\(\); \}', r'x0 = h_fma_ps\(x3, x0, x2, 0, 0\); xh0 = xz\(\);'],
+                       'SP_WHOLE_AIM();', 'x0', 60)]}),
 }
 # What the changes were derived from: the smoothing, its 18, the 0.75 and its square; the turn towards a line of
-# points, the turn by a share below it, and the 10. (rva, bytes).
-READ = [(0x102ffa0, 0x327), (0x615d84c, 4), (0x6159cc4, 4), (0x615d380, 4), (0x4b4fc60, 0x13c), (0x43bebf0, 0x5e0), (0x6159bd0, 4)]
-DIGEST = 'd11c374eb6430ddea104261cb748723043c478b3a88d6329535a37e2266560c1'
+# points, the turn by a share below it, and the 10; the direction somebody keeps, and its 2 beside that 10. (rva, bytes).
+READ = [(0x102ffa0, 0x327), (0x615d84c, 4), (0x6159cc4, 4), (0x615d380, 4), (0x4b4fc60, 0x13c), (0x43bebf0, 0x5e0), (0x6159bd0, 4),
+        (0x2c8fe70, 0x4bc), (0x6159bd4, 4)]
+DIGEST = '1ec559941be4300fecbd4c0f63c5bfa50fb4a7d93caeed8b0a8174212b3804c3'
 START = re.compile(r'^__attribute__\(\(noinline\)\) void (f_[0-9a-f]+)\(Cpu \*c\) \{ FUNC_PROLOGUE(?:_Y)?\(\);$')
-# How far behind the anchor its two uses may be.
-NEAR = 6
 
 
 def digest(exe: Path):
@@ -67,7 +71,7 @@ def patch(unit: str, text: str, part: str, functions: dict, header: str):
     """The unit's text with the header behind its #include "rt.h" and the lines at their anchors. Exits when the unit
     is not what the change was made for."""
     lines = text.split('\n')
-    if any(l.startswith('#define SP_') or 'SP_WHOLE_WAY' in l for l in lines):
+    if any(l.startswith('#define SP_') or 'SP_WHOLE_' in l for l in lines):
         sys.exit(f'{unit}: the change is in it already')
     at = {m[1]: i for i, l in enumerate(lines) if (m := START.match(l))}
     order = sorted(at.values()) + [len(lines)]
@@ -77,17 +81,21 @@ def patch(unit: str, text: str, part: str, functions: dict, header: str):
             sys.exit(f'{unit}: {name} is not there')
         lo = at[name]
         hi = order[order.index(lo) + 1]
-        for anchor, uses, line in places:
+        for anchor, uses, line, register, near in places:
             found = [i for i in range(lo, hi) if re.fullmatch(anchor, lines[i])]
             if len(found) != 1:
                 sys.exit(f'{unit}: {name}: the anchor is there {len(found)} times')
-            i = found[0]
+            i, used = found[0], set()
             for use in uses:
-                i = next((j for j in range(i + 1, min(found[0] + NEAR + 1, hi)) if re.fullmatch(use, lines[j])), None)
+                i = next((j for j in range(i + 1, min(found[0] + near + 1, hi)) if re.fullmatch(use, lines[j])), None)
                 if i is None:
                     sys.exit(f'{unit}: {name}: the anchor\'s value is not used as the change expects')
-            if any(lines[j].startswith('x1 = ') for j in range(found[0] + 1, i)):
+                used.add(i)
+            between = [lines[j] for j in range(found[0] + 1, i) if j not in used]
+            if any(re.search(rf'\b{register} = ', l) for l in between):
                 sys.exit(f'{unit}: {name}: another value comes between the anchor and its use')
+            if any(l.startswith('L_') or 'goto ' in l for l in between):
+                sys.exit(f'{unit}: {name}: a branch comes between the anchor and its use')
             add[found[0]] = line
     inc = [i for i, l in enumerate(lines[:20]) if l == '#include "rt.h"']
     if len(inc) != 1:
@@ -100,7 +108,7 @@ def patch(unit: str, text: str, part: str, functions: dict, header: str):
         if i in add:
             out.append(add[i])
     new = '\n'.join(out)
-    if undone(new, head, [line for places in functions.values() for _, _, line in places]) != text:
+    if undone(new, head, [place[2] for places in functions.values() for place in places]) != text:
         sys.exit(f'{unit}: more than the added lines changed')
     return new
 
