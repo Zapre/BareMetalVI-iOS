@@ -29,6 +29,12 @@ mod pool_replay;
 mod use_marks {
     /// `baremetal-gpu`'s `native::use_marks::SWEEP_FRAMES`.
     pub(crate) const SWEEP_FRAMES: u64 = 8;
+
+    /// `native::use_marks::look`, for `RunsIdle::from_switch`, which a replay does not use: its policies
+    /// are the arguments', and the sweeps are the trace's.
+    pub(crate) fn look() -> (u64, std::time::Duration) {
+        (SWEEP_FRAMES, std::time::Duration::from_secs(1))
+    }
 }
 
 fn main() {
