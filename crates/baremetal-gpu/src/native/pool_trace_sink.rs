@@ -85,7 +85,7 @@ fn open(chunk: u64) {
     #[cfg(not(target_vendor = "apple"))]
     let path = std::path::PathBuf::from(format!("{asked}-{secs}.bmpt"));
     let stream_pool = baremetal_core::pool_runs::stream_pool().map(|s| s.pool as u64);
-    let header = Header { page: super::regions::PAGE, chunk, sweep_frames: super::use_marks::SWEEP_FRAMES as u32, stream_pool };
+    let header = Header { page: super::regions::PAGE, chunk, sweep_frames: super::use_marks::look().0 as u32, stream_pool };
     let made = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)

@@ -88,6 +88,7 @@ pub mod compile_once;
 pub(crate) mod follow;
 pub(crate) mod release_views;
 pub(crate) mod runs_idle;
+pub(crate) mod view_pages;
 // The pool trace's format and its replay; tools/pool-replay builds them on any host. The
 // recorder (`BAREMETAL_POOL_TRACE`): what it writes, and the host's side.
 pub(crate) mod pool_trace;
