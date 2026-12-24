@@ -623,7 +623,7 @@ super::switches! {
     SKIP_DRAWS_ALTERNATE: Bool = "off", Gpu, Diagnostic, Set,
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_GROUPS: List = "unset", Gpu, Experimental, Value,
-        "<name>:[off,][<run>/<of>,]<hash>,...;<name>:...: shader groups left out, or run in <run> of <of> frames; off = later";
+        "<name>:[off,][count,][<n>/<of>,]<hash>,..;..: groups left out, or run <n> of <of> frames; off = later; count = counted";
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SMOOTH: String = "off", Gpu, Experimental, Value,

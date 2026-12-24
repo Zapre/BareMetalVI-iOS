@@ -344,7 +344,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SCAN_TARGETS` | bool | off | set, not empty, not 0 | experimental | The texture scanner also reads render targets, as it did before |
 | `BAREMETAL_SKIP_DRAWS` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw whose pipeline uses one; other entries are ignored |
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
-| `BAREMETAL_SKIP_GROUPS` | list | unset | value | experimental | &lt;name&gt;:[off,][&lt;run&gt;/&lt;of&gt;,]&lt;hash&gt;,...;&lt;name&gt;:...: shader groups left out, or run in &lt;run&gt; of &lt;of&gt; frames; off = later |
+| `BAREMETAL_SKIP_GROUPS` | list | unset | value | experimental | &lt;name&gt;:[off,][count,][&lt;n&gt;/&lt;of&gt;,]&lt;hash&gt;,..;..: groups left out, or run &lt;n&gt; of &lt;of&gt; frames; off = later; count = counted |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
 | `BAREMETAL_SMOOTH` | string | off | value | experimental | &lt;rate&gt;[:&lt;behind&gt;[:turn\|watch]], as 30: pictures between the title's own; turn: led by the stick (expires 2027-01-06) |
 | `BAREMETAL_SUBMIT_AHEAD` | enum | off | value | experimental | 1: a helper thread scans queued submissions before the submit thread gets there (#127); verify: both scan |
