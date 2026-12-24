@@ -40,6 +40,8 @@ pub(super) struct Viewed<B: DescriptorBackend> {
     pub(super) fresh: Fresh,
     /// The page tables given to the submission under preparation, with their heaps.
     given: RefCell<Vec<(Rc<NativeHeap<B>>, Rc<Pages<B>>)>>,
+    /// The marks buffers given to it: one, or another where the table grew meanwhile.
+    marks: RefCell<Vec<Rc<Pages<B>>>>,
     /// The share of the pass to go through next, and the frame the last was gone through in.
     step: Cell<(usize, u64)>,
 }
@@ -51,6 +53,7 @@ impl<B: DescriptorBackend> Viewed<B> {
             pages: RefCell::default(),
             fresh: Fresh::default(),
             given: RefCell::default(),
+            marks: RefCell::default(),
             step: Cell::new((0, u64::MAX)),
         })
     }
@@ -97,16 +100,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// All commands of a submission are prepared (`preps`) and none is encoded: see the module.
-    pub(super) fn settle_viewed_pages(&self, preps: &mut [Prep<B>]) {
+    /// Marks buffer `marks` goes to a command of the submission under preparation.
+    pub(super) fn marks_given(&self, marks: &Rc<Pages<B>>) {
+        if let Some(v) = &self.viewed {
+            let mut given = v.marks.borrow_mut();
+            if !given.iter().rev().any(|m| Rc::ptr_eq(m, marks)) {
+                given.push(marks.clone());
+            }
+        }
+    }
+
+    /// All commands of a submission are prepared (`preps`, the heap entries they reach in `ranges`)
+    /// and none is encoded: see the module.
+    pub(super) fn settle_viewed_pages(&self, preps: &mut [Prep<B>], ranges: &mut [HeapRange]) {
         let Some(v) = &self.viewed else { return };
         let given = std::mem::take(&mut *v.given.borrow_mut());
+        let marks = std::mem::take(&mut *v.marks.borrow_mut());
         let Some(only) = v.only().filter(|_| self.runs_idle.borrow().on()) else { return v.fresh.borrow_mut().clear() };
-        self.walk_views(v);
         let mut pages = v.pages.borrow_mut();
         for (at, len) in v.fresh.borrow_mut().drain(..) {
             pages.add(at, len, true);
         }
+        // After them: a view it met first would be one the heaps held before.
+        self.walk_views(v, &mut pages);
         if !pages.has_fresh() {
             return;
         }
@@ -114,14 +130,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let back = pages.take_fresh(&mut self.runs_idle.borrow_mut(), crate::frame::current(), only, &|at, len| under(&maps, at, len));
         drop((pages, maps));
         if back != 0 {
-            self.give_tables_again(given, preps);
+            self.give_tables_again(given, &marks, preps, ranges);
         }
     }
 
-    /// The commands `preps` take the page tables of now in place of those they were `given`.
-    fn give_tables_again(&self, given: Vec<(Rc<NativeHeap<B>>, Rc<Pages<B>>)>, preps: &mut [Prep<B>]) {
+    /// The commands `preps` take the page tables of now in place of those they were `given`. With
+    /// them come the heap entries that show the tables' new runs, which the passes must name, and a
+    /// marks buffer (they were given `marks`) with room for what the title mapped since: a shader
+    /// stores its mark unchecked, at the table's block.
+    fn give_tables_again(&self, given: Vec<(Rc<NativeHeap<B>>, Rc<Pages<B>>)>, marks: &[Rc<Pages<B>>], preps: &mut [Prep<B>], ranges: &mut [HeapRange]) {
         for (heap, old) in given {
-            let new = match self.memory_table(&heap).and_then(|t| self.write_pairs(&heap).map(|()| t)) {
+            let new = self.memory_table(&heap).and_then(|table| {
+                self.write_pairs(&heap)?;
+                let blocks = crate::native::use_marks::blocks_in(table.byte_len());
+                let short = |m: &Rc<Pages<B>>| m.byte_len() < crate::native::use_marks::buffer_bytes(blocks);
+                let marks = marks.iter().any(short).then(|| self.marks_for(blocks)).transpose()?;
+                Ok((table, marks))
+            });
+            let (new, room) = match new {
                 Ok(new) => new,
                 Err(e) => {
                     tracing::debug!(error = %e, "the submission keeps the page table it was prepared with");
@@ -131,18 +157,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if Rc::ptr_eq(&old, &new) {
                 continue;
             }
-            let [was, now] = [&old, &new].map(|t| self.backend.gpu_address(&t.buf, t.ptr()).to_le_bytes());
-            for p in preps.iter_mut() {
-                let mut bound = false;
-                for b in p.bufs.iter_mut().filter(|b| Rc::ptr_eq(b, &old.buf)) {
-                    *b = new.buf.clone();
-                    bound = true;
+            let pairs = heap.count + 2 * heap.pairs.get().1;
+            for p in preps.iter_mut().filter(|p| p.bufs.iter().any(|b| Rc::ptr_eq(b, &old.buf))) {
+                self.take_instead(p, &old, &new);
+                for old in marks.iter().filter(|m| room.as_ref().is_some_and(|r| m.byte_len() < r.byte_len())) {
+                    self.take_instead(p, old, room.as_ref().expect("checked"));
                 }
-                if bound {
-                    for root in std::iter::once(&mut p.root).chain(&mut p.ps_root) {
-                        root.0.as_chunks_mut::<8>().0.iter_mut().filter(|a| **a == was).for_each(|a| *a = now);
-                    }
+                for r in ranges[p.heap_ranges.0..p.heap_ranges.1].iter_mut().filter(|r| r.pool_pairs) {
+                    r.end = r.end.max(pairs);
                 }
+            }
+        }
+    }
+
+    /// Command `p` takes `new` wherever it holds `old`.
+    fn take_instead(&self, p: &mut Prep<B>, old: &Pages<B>, new: &Pages<B>) {
+        let mut bound = false;
+        for b in p.bufs.iter_mut().filter(|b| Rc::ptr_eq(b, &old.buf)) {
+            *b = new.buf.clone();
+            bound = true;
+        }
+        if bound {
+            let [was, now] = [old, new].map(|t| self.backend.gpu_address(&t.buf, t.ptr()).to_le_bytes());
+            for root in std::iter::once(&mut p.root).chain(&mut p.ps_root) {
+                root.0.as_chunks_mut::<8>().0.iter_mut().filter(|a| **a == was).for_each(|a| *a = now);
             }
         }
     }
@@ -162,13 +200,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Once a frame, the next share of the views the heaps hold.
-    fn walk_views(&self, v: &Viewed<B>) {
+    fn walk_views(&self, v: &Viewed<B>, pages: &mut ViewPages) {
         let (step, last) = v.step.get();
         let frame = crate::frame::current();
         if frame == last {
             return;
         }
-        let mut pages = v.pages.borrow_mut();
         for heap in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
             let share = heap.count * step / PASS..heap.count * (step + 1) / PASS;
             heap.title_views.borrow().for_each_in(share.clone(), |_, &(at, len, _)| pages.add(at, len, false));
@@ -242,8 +279,91 @@ mod tests {
             heap.title_views.borrow_mut().insert(index, (AT + page * PAGE + 16, 256, Some(1)));
         }
         h.memory_args(Some(heap), &mut preps[1]).unwrap();
-        h.settle_viewed_pages(&mut preps);
+        h.settle_viewed_pages(&mut preps, &mut []);
         preps
+    }
+
+    /// The share of the heap a frame goes through may hold the view the submission brings: it is a
+    /// new one all the same. One view in [`PASS`] had its page missing before, for some pictures.
+    #[test]
+    fn a_view_in_the_share_of_its_frame_is_new_too() {
+        for past in 0..PASS as u64 {
+            let (h, heap) = host(RunsViewed::All);
+            for _ in 0..past {
+                submit(&h, &heap, None);
+                frames_pass(&h, 1);
+            }
+            submit(&h, &heap, None);
+            frames_pass(&h, 40);
+            let share = heap.count * h.viewed.as_ref().unwrap().step.get().0 / PASS;
+            for p in &submit(&h, &heap, Some((share, 5))) {
+                assert!(shows(&h, &heap, p, 5), "a view at entry {share}, {past} frames on");
+            }
+        }
+    }
+
+    /// While a submission is prepared another thread of the title maps memory in more regions than
+    /// the page table had. The table the commands take instead has a block for each; a lookup in the
+    /// last of them stored its mark past the marks buffer the commands had, into other memory.
+    #[test]
+    fn a_table_made_again_comes_with_marks_for_all_its_blocks() {
+        let (h, heap) = host(RunsViewed::All);
+        submit(&h, &heap, None);
+        frames_pass(&h, 40);
+        let mut preps = [prep(), prep()];
+        for p in &mut preps {
+            h.memory_args(Some(&heap), p).unwrap();
+            h.use_mark_args(p).unwrap();
+        }
+        let pool = PoolInfo { id: 2, base: 0x5000_0000, len: 1 << 26, memory_entry: None };
+        for region in 1..=80u64 {
+            h.memory.mapped((AT + (region << 28)) as usize, PAGE as usize, &pool, (region * PAGE) as usize);
+        }
+        heap.title_views.borrow_mut().insert(7, (AT + 5 * PAGE + 16, 256, Some(1)));
+        h.settle_viewed_pages(&mut preps, &mut []);
+        let current = heap.table.borrow();
+        let table = &current.as_ref().unwrap().1;
+        // SAFETY: the table's own words, which nothing writes now.
+        let words = unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), table.byte_len() / 4) };
+        let blocks = crate::native::use_marks::regions_of_blocks(words).len();
+        assert!(blocks > 80, "the table has the new regions: {blocks}");
+        let marks = h.use_marks.borrow().buf.clone().unwrap();
+        assert!(marks.byte_len() >= crate::native::use_marks::buffer_bytes(blocks), "a mark for every entry");
+        let at = |p: &Pages<Recording>| h.backend.gpu_address(&p.buf, p.ptr()).to_le_bytes();
+        for p in &preps {
+            assert_eq!(p.root.0.as_chunks::<8>().0, [at(table), at(&marks)], "both by their addresses");
+            assert!([&table.buf, &marks.buf].iter().all(|b| p.bufs.iter().any(|a| Rc::ptr_eq(a, b))), "and kept");
+        }
+    }
+
+    /// A page that comes back while a submission is prepared may take a heap entry past those its
+    /// commands had: a pass names the entries its commands say they reach, and work that reads a
+    /// buffer no pass named reads nothing until the heap's set is committed next.
+    #[test]
+    fn the_entries_of_pages_that_come_back_are_named_by_the_commands() {
+        let (h, heap) = host(RunsViewed::All);
+        submit(&h, &heap, None);
+        frames_pass(&h, 40);
+        let mut preps = [prep(), prep()];
+        let mut ranges = Vec::new();
+        for (i, p) in preps.iter_mut().enumerate() {
+            h.memory_args(Some(&heap), p).unwrap();
+            let end = heap.count + 2 * heap.pairs.get().1;
+            ranges.push(HeapRange { start: 3, end: 4, writes: false, fragment: false, pool_pairs: false });
+            ranges.push(HeapRange { start: heap.count, end, writes: false, fragment: false, pool_pairs: true });
+            p.heap_ranges = (2 * i, 2 * i + 2);
+        }
+        let before = heap.pairs.get().1;
+        for page in [5, 9, 13] {
+            heap.title_views.borrow_mut().insert(page as usize, (AT + page * PAGE + 16, 256, Some(1)));
+        }
+        h.settle_viewed_pages(&mut preps, &mut ranges);
+        let now = heap.pairs.get().1;
+        assert!(now > before, "the pages took entries of their own: {before} {now}");
+        for r in ranges.chunks(2) {
+            assert_eq!((r[0].start, r[0].end), (3, 4));
+            assert_eq!((r[1].start, r[1].end), (heap.count, heap.count + 2 * now), "every one of them is named");
+        }
     }
 
     /// The runs of pages no lookup marked for more than 32 frames go at the first follow after.

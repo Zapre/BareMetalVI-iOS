@@ -112,6 +112,11 @@ pub(crate) fn buffer_bytes(blocks: usize) -> usize {
     blocks.max(64) * 4096 * 8
 }
 
+/// The blocks a page table of `bytes` bytes has room for, the null block with them.
+pub(crate) fn blocks_in(bytes: usize) -> usize {
+    (bytes / 4).saturating_sub(4096) / 8192
+}
+
 /// A run by its pool and start: `(pool, start in the pool)`.
 pub(crate) type RunKey = (usize, u64);
 

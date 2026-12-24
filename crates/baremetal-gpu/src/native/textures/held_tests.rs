@@ -366,7 +366,9 @@ fn a_table_nobody_names_outlives_10_000_later_ones_that_are_held() {
         let side = |i: usize| if all_tables || i % 4 == 0 { 64 } else { 128 };
         let mut w = a_table_and_10_000_later(Kept { hold: mib << 20, ..Kept::default() }, side);
         w.check();
-        assert!(w.t.kept.other_bytes() <= (mib << 20) / 4, "the others keep to the bound");
+        // Under pressure the others keep to a quarter of the bound, or are small ones all, within theirs.
+        let (others, small, quarter) = (w.t.kept.other_bytes(), w.t.kept.last_bytes, (mib << 20) / 4);
+        assert!(small <= quarter * 3 && (others <= quarter || others == small), "{others} bytes, {small} of small ones");
         assert_eq!(w.t.kept.take_tables_cleared(), 0);
         assert!(all_tables || w.t.kept.take_made_small() > 1000);
     }
@@ -412,6 +414,31 @@ fn a_table_is_cleared_after_all_others() {
     assert_eq!([0, 1, 2, 3].map(|e| w.seen(e)), [0, 0, 0, 0x24], "the others first, then the first table");
     assert!(!w.t.kept.contains(tables[0]) && w.t.kept.contains(tables[1]));
     assert_eq!(w.t.kept.take_tables_cleared(), 1);
+}
+
+/// Wired memory past its ceiling takes nothing from the tables, not even from those that have the room of
+/// the others already: a quarter of the bound is what the others keep.
+#[test]
+fn pressure_clears_no_table_that_has_the_room_of_the_others() {
+    let mut w = World::of(5, 5 * BLOCK, Kept { hold: 4 * LARGE, ..Kept::default() });
+    let large = w.place_at(0, 0, 512, 10, 0x21);
+    (1..4).for_each(|i| _ = w.place_at(i, i * BLOCK, 64, 7, 0x21 + i as u8));
+    submit(&mut w.t, &[]);
+    for entry in 0..4 {
+        w.place_at(4, entry * BLOCK + 0x800, 64, 7, 0x77);
+        submit(&mut w.t, &[]);
+    }
+    // Two large textures' worth of tables past their own bytes: half the bound.
+    w.t.kept.bytes += MOST + 2 * LARGE;
+    w.t.kept.table_bytes += MOST + 2 * LARGE;
+    for pressed in [false, true] {
+        wire(&mut w.t, if pressed { 7202 } else { 5000 });
+        for _ in 0..4 {
+            submit(&mut w.t, &[]);
+            assert_eq!([0, 1, 2, 3].map(|e| w.seen(e)), [0x21, 0x22, 0x23, 0x24], "pressed {pressed}");
+        }
+        assert_eq!((w.t.textures[&large].dropped, w.t.kept.take_tables_cleared()), (if pressed { 4 } else { 0 }, 0));
+    }
 }
 
 /// The marks say when a held copy's memory is another's: without them none is held.
@@ -660,4 +687,33 @@ fn a_walk_with_every_part_on_shows_nothing_empty_foreign_or_old() {
     }
     assert!(late_most <= 3, "work saw what was there before for {late_most} submissions");
     assert!(small > 20 && whole > 100 && waited > 500, "{small} made small, {whole} shrunk, {waited} waits");
+}
+
+/// The same after a long walk, when most held textures are small already: the quarter of the bound that
+/// pressure leaves is less than their count has. Before, as many as were past it, up to 4,600 with
+/// 128 MiB, were emptied in one sync.
+#[test]
+fn pressure_empties_no_small_ones_after_a_long_walk() {
+    const BLOCKS: usize = 240;
+    let mut w = World::new(BLOCKS, 24 * LARGE);
+    for i in 0..BLOCKS {
+        w.place(2 * i, 0x21);
+    }
+    submit(&mut w.t, &[]);
+    for i in 0..BLOCKS {
+        w.place(2 * i + 1, 0x77);
+        submit(&mut w.t, &[]);
+    }
+    for _ in 0..HEAP_READ_KEEP + 2 {
+        submit(&mut w.t, &[]);
+    }
+    let small = w.t.kept.cuts() as u64;
+    assert!(small * SMALL > 24 * LARGE / 4 / 4 * 3, "more than pressure leaves: {small}");
+    wire(&mut w.t, 7202);
+    for sync in 1..8 {
+        submit(&mut w.t, &[]);
+        let empty = (0..BLOCKS).filter(|&i| w.seen(2 * i) == 0).count();
+        assert_eq!((empty, w.t.kept.len()), (0, BLOCKS), "sync {sync}");
+    }
+    assert_eq!(w.t.kept.last_bytes, w.t.kept.bytes(), "all of them are small");
 }

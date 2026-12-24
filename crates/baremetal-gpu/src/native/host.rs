@@ -6073,16 +6073,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a shader that marks the pages its lookups reach is given last ([`Binding::memory_uses`]):
     /// the marks buffer, made larger when the page table has more blocks than it holds.
     fn use_mark_args(&self, p: &mut Prep<B>) -> Result<(), String> {
-        let mut m = self.use_marks.borrow_mut();
-        let need = super::use_marks::buffer_bytes(m.regions.len());
-        if m.buf.as_ref().is_none_or(|b| b.byte_len() < need) {
-            m.buf = Some(Rc::new(Pages::new(&self.backend, need)?));
-        }
-        let marks = m.buf.clone().expect("made above");
+        let blocks = self.use_marks.borrow().regions.len();
+        let marks = self.marks_for(blocks)?;
+        self.marks_given(&marks);
         let gpu = self.backend.gpu_address(&marks.buf, marks.ptr());
         p.bufs.push(marks.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
         Ok(())
+    }
+
+    /// The marks buffer, made again if a page table of `blocks` blocks has more entries than it.
+    fn marks_for(&self, blocks: usize) -> Result<Rc<Pages<B>>, String> {
+        let mut m = self.use_marks.borrow_mut();
+        let need = super::use_marks::buffer_bytes(blocks);
+        if m.buf.as_ref().is_none_or(|b| b.byte_len() < need) {
+            m.buf = Some(Rc::new(Pages::new(&self.backend, need)?));
+        }
+        Ok(m.buf.clone().expect("made above"))
     }
 
     /// Every [`use_marks::look`](super::use_marks::look) frames: the pages marked since the last sweep, each noted
@@ -8009,7 +8016,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_vendor = "apple")]
         drop(prep);
         batch_check.report(self.submissions.get());
-        self.settle_viewed_pages(&mut preps);
+        self.settle_viewed_pages(&mut preps, &mut heap_ranges);
         self.translate_guests();
 
         // `BAREMETAL_TRACE_SPLIT_DRAWS`: a draw of a named pipeline runs in a pass of its own.
