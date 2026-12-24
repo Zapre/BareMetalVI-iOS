@@ -2395,7 +2395,8 @@ fn covered_and_budget_eviction_drop_unshown_copies() {
 pub(in crate::native) struct CoveredCopies {
     pub(in crate::native) title: crate::native::title::Title<Recording>,
     memory: Vec<u32>,
-    records: [u32; 8],
+    /// On its own: the host reads it where it is, also after a test's helper gave this back.
+    records: Box<[u32; 8]>,
 }
 
 impl CoveredCopies {
@@ -2407,7 +2408,7 @@ impl CoveredCopies {
         let base = memory.as_ptr() as usize;
         let pool = PoolInfo { id: 1, base, len: memory.len() * 4, memory_entry: None };
         title.host.memory.mapped(base, pool.len, &pool, 0);
-        Self { title, memory, records: [0; 8] }
+        Self { title, memory, records: Box::new([0; 8]) }
     }
 
     pub(in crate::native) fn place(&mut self, at: usize, size: u32) -> usize {
@@ -2431,7 +2432,8 @@ impl CoveredCopies {
 
     pub(in crate::native) fn show(&mut self, key: usize) -> Rc<NativeHeap<Recording>> {
         let start = self.records.as_ptr() as u64;
-        let heap = self.title.host.heap(HeapKind::Resource, start, 1).unwrap();
+        let there = self.title.host.heap_at(start).map(|(heap, _)| heap);
+        let heap = there.unwrap_or_else(|| self.title.host.heap(HeapKind::Resource, start, 1).unwrap());
         let mut srv = [0u32; 10];
         (srv[0], srv[1], srv[5]) = (28, 4, 1);
         crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, start);
@@ -2466,7 +2468,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     let old = f.place(0, 32);
     let heap = f.show(old);
     let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
-    let record = f.records;
+    let record = *f.records;
     let new = f.place(0x800, 16);
     // Both retry caches must be discarded, including a pending attempt on a shown entry.
     heap.pending_mirror.borrow_mut().insert(0, ([7; 12], 0, 0));
@@ -2512,7 +2514,7 @@ fn covered_clear_keeps_stale_records_null_until_a_title_placement() {
     assert!(heap.shows_texture(old));
     assert_eq!(heap.heap.borrow()[&0].1, u32::MAX);
     assert_eq!(f.title.uploads_of(old), 1);
-    assert_eq!(f.records, record, "the title never rewrote its record");
+    assert_eq!(*f.records, record, "the title never rewrote its record");
     assert_eq!(f.title.covered_history.ping_pong, 1);
 }
 
