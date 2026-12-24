@@ -798,7 +798,12 @@ fn prepare(start: Start) -> Result<Running> {
         let levels = crate::modules::gpk::levels_left_out(std::path::Path::new(&dir));
         if levels != 0 {
             tracing::info!(levels, "gpk: the packs leave out the texture levels that are never shown");
-            baremetal_gpu::native::textures::levels_are_left_out();
+            baremetal_gpu::native::textures::levels_are_left_out(baremetal_gpu::native::textures::Shown::Large);
+        }
+        let levels = crate::modules::gpk::data_maps_left_out(std::path::Path::new(&dir));
+        if levels != 0 {
+            tracing::info!(levels, "gpk: the packs leave out the finer levels of bump and mask maps");
+            baremetal_gpu::native::textures::levels_are_left_out(baremetal_gpu::native::textures::Shown::DataMapsSmall);
         }
     }
     // The clips that were converted for it are played by the video hardware (`BAREMETAL_FILMS`).

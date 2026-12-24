@@ -12,7 +12,7 @@ use baremetal_formats::texture::{Desc, Swizzle};
 pub(in crate::native::textures) const KEY: usize = 0x51f40;
 const PAGE: usize = 1 << 16;
 
-/// Title memory in one pool at its own address, and a 1024 x 1024 BC7 texture of 11 levels in it that entry 0 of a
+/// Title memory in one pool at its own address, and a 1024 x 1024 sRGB BC7 texture of 11 levels in it that entry 0 of a
 /// heap shows.
 pub(in crate::native::textures) struct Scene {
     pub(in crate::native::textures) t: Title<Recording>,
@@ -53,7 +53,8 @@ impl Scene {
         let memory = vec![0x33u8; layout.size as usize];
         let info = TextureInfo {
             dimension: Dimension::Tex2d,
-            format: 98,
+            // (a colour texture: a data map of this size has no level to spare with `3,retained`)
+            format: 99,
             width: 1024,
             height: 1024,
             depth_or_layers: 1,

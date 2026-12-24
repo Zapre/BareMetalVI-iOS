@@ -95,7 +95,7 @@ impl World {
         let key = placed_key(address, &[side; 14]);
         let info = TextureInfo {
             dimension: Dimension::Tex2d,
-            format: 98,
+            format: 99,
             width: side,
             height: side,
             depth_or_layers: 1,

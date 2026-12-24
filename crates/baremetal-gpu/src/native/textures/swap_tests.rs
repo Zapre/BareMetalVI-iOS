@@ -320,7 +320,7 @@ impl Many {
         for (i, &key) in keys.iter().enumerate() {
             let info = TextureInfo {
                 dimension: Dimension::Tex2d,
-                format: 98,
+                format: 99,
                 width: 512,
                 height: 512,
                 depth_or_layers: 1,
