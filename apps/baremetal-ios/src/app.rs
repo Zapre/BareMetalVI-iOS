@@ -794,26 +794,8 @@ fn launch_checks(layer: *mut AnyObject) -> bool {
     failed == 0 && missing.is_empty() && autoboot && !BOOTED.load(Ordering::SeqCst)
 }
 
-/// Whether the title may start with the room that is really empty; if not, the page asks. `anyway`: it has been asked.
-fn enough_room(anyway: bool) -> bool {
-    let raw = baremetal_core::switches::START_ROOM_MB.var().ok();
-    let (limit, note) = crate::room::start_limit(raw.as_deref());
-    if let Some(note) = note {
-        logln!("{note}");
-    }
-    match crate::room::may_start(crate::data::really_empty(), limit, anyway) {
-        Ok(()) => true,
-        Err(short) => {
-            logln!("{}", short.line());
-            crate::room_ask::show(short);
-            false
-        }
-    }
-}
-
 /// 'Start anyway' on the page's question.
 pub fn start_anyway() {
-    logln!("boot: started anyway, by hand");
     start_stage(Stage::BootAnyway);
 }
 
@@ -836,7 +818,8 @@ fn boot(layer: *mut AnyObject, anyway: bool) {
     }
     fetch_settings();
     // After the settings: the limit is one of them.
-    if !enough_room(anyway) {
+    if let Err(short) = crate::room_watch::may_start(anyway) {
+        crate::room_ask::show(short);
         return;
     }
     BOOTED.store(true, Ordering::SeqCst);

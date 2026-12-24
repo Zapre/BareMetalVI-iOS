@@ -29,8 +29,7 @@ mod offline;
 pub mod storage;
 pub mod sync;
 pub mod standing;
-#[cfg(any(target_os = "ios", test))]
-mod room;
+pub mod room;
 pub mod verdict;
 
 #[cfg(target_os = "ios")]

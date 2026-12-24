@@ -10,7 +10,7 @@ use std::time::Instant;
 use baremetal_metal::packed_cache::Counts;
 
 use crate::logln;
-use crate::room::{Told, Watch};
+use crate::room::{self, Short, Told, Watch};
 
 /// The game's start: when, and what the shader files had been read for before it (the checks read them too).
 static GAME: OnceLock<(Instant, [Counts; 2])> = OnceLock::new();
@@ -20,6 +20,21 @@ pub fn start() {
     if let Err(e) = std::thread::Builder::new().name("room".into()).spawn(watch) {
         logln!("room: no thread to follow it ({e})");
     }
+}
+
+/// Whether the game may start with the room that is really empty now (`BAREMETAL_START_ROOM_MB`); the log says why not.
+/// `anyway`: the player was asked and said so.
+pub fn may_start(anyway: bool) -> Result<(), Short> {
+    let raw = baremetal_core::switches::START_ROOM_MB.var().ok();
+    let (limit, note) = room::start_limit(raw.as_deref());
+    if let Some(note) = note {
+        logln!("{note}");
+    }
+    let empty = crate::data::really_empty();
+    if anyway {
+        logln!("boot: started anyway, by hand, whatever room there is");
+    }
+    room::may_start(empty, limit, anyway).inspect_err(|short| logln!("{}", short.line()))
 }
 
 /// The game is about to start.
