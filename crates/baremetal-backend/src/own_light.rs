@@ -93,6 +93,8 @@ pub struct Image {
 pub struct TextureArg {
     pub index: usize,
     pub write: bool,
+    /// The title binds it only at times: where it is not there, nothing is bound and the pass runs.
+    pub maybe: bool,
     pub from: Origin,
 }
 
@@ -452,7 +454,12 @@ impl Draft {
                     _ => return Err("read or write".into()),
                 };
                 let from = self.from(images, words, if write { InputKind::Write } else { InputKind::Read })?;
-                self.textures.push(TextureArg { index, write, from });
+                let maybe = match (words.next(), from) {
+                    (None, _) => false,
+                    (Some("maybe"), Origin::Title(_)) => true,
+                    _ => return Err("only maybe, for a texture of the title's".into()),
+                };
+                self.textures.push(TextureArg { index, write, maybe, from });
             }
             "target" => {
                 let index = index(words.next())?;

@@ -259,6 +259,33 @@ number 0 0.5\nwords 1 2 0011223344556677 r2+4\nwords 3 1 8899aabbccddeeff r4+8\n
     crate::descriptor::forget(written.0);
 }
 
+/// A texture the title binds only at times does not hold the pass up while it is not there; without the
+/// word for it, it does.
+#[test]
+fn a_texture_that_may_be_missing_is_left_unbound() {
+    let runs = |word: &str| {
+        let mut f = Frame::new(&format!(
+            "source s\nleave 0011223344556677\npass p\nkernel k\nbefore 0011223344556677
+texture 0 write 0011223344556677 o0\ntexture 1 write 0011223344556677 o1 {word}"
+        ));
+        let [lit, more] = [Format::Rg11b10Float, Format::R8Unorm].map(target);
+        let mut frame = |targets: &[Rc<TextureDesc>]| {
+            f.list.set_render_targets(targets, None);
+            f.dispatch(LIGHT);
+            let passes = f.submit();
+            f.present();
+            passes == [("own", 0)]
+        };
+        let alone = std::slice::from_ref(&lit);
+        let ran = [frame(alone), frame(alone), frame(&[lit.clone(), more])];
+        let seen: Vec<_> = f.host.backend.own.borrow().iter().map(|o| o.2.clone()).collect();
+        (ran, seen)
+    };
+    let (lit, more) = (Some(Format::Rg11b10Float), Some(Format::R8Unorm));
+    assert_eq!(runs("maybe"), ([false, true, true], vec![vec![lit, None], vec![lit, more]]));
+    assert_eq!(runs(""), ([false; 3], vec![]));
+}
+
 /// The sun maps are gone while frames without the title's light are recorded already: ours goes on with
 /// the last ones, as long as the title has that texture, and is a picture without light in none of them.
 #[test]

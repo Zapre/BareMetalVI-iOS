@@ -366,7 +366,8 @@ fn put_together<B: DescriptorBackend>(
         let instead = |why| if old == Old::No { Err(why) } else { kept_texture(i).ok_or(why) };
         now().or_else(instead).map(Some)
     };
-    let textures = pass.textures.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
+    let textures = pass.textures.iter().map(|t| texture(t.from).or_else(|why| if t.maybe { Ok(None) } else { Err(why) }));
+    let textures = textures.collect::<Result<_, _>>()?;
     let targets = pass.targets.iter().map(|t| texture(t.from)).collect::<Result<_, _>>()?;
     // A buffer's address and the bytes there are from it on; `None`: the title does not say.
     let memory = |input: &Input, mark: &Mark<B>, offset: usize| match input.place {

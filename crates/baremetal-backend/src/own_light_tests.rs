@@ -43,7 +43,7 @@ fn a_plan_file_says_what_goes_and_what_comes() {
     assert_eq!(shade.anchor, Anchor { programs: vec![B], side: Side::Before, nth: 2 });
     assert_eq!(shade.inputs[0], Input { programs: vec![A], place: Place::Table { slot: 3, entry: 12 }, kind: InputKind::Read });
     assert_eq!(shade.inputs[1].place, Place::Depth);
-    assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, from: Origin::Image(0) });
+    assert_eq!(shade.textures[2], TextureArg { index: 2, write: true, maybe: false, from: Origin::Image(0) });
     assert_eq!(shade.inputs[shade.buffers[0].input].kind, InputKind::Buffer { offset: 0, bytes: 0 });
     assert_eq!(shade.inputs[shade.buffers[1].input].kind, InputKind::Buffer { offset: 0x20, bytes: 256 });
     assert_eq!(shade.words.len(), 25, "up to the frame's number");
@@ -100,6 +100,7 @@ fn a_line_that_cannot_be_used_refuses_the_file_and_says_where() {
         ("texture 31 read 0011223344556677 o1", "index"),
         ("texture 1 read 0011223344556677 r1", "root slot"),
         ("texture 1 read image none", "no image"),
+        ("texture 1 read 0011223344556677 o1 perhaps", "only maybe"),
         ("texture 1 read 0011223344556677 x1", "no place"),
         ("number 1024 1", "0 to 1023"),
         ("number 1 one", "is no number"),
@@ -321,6 +322,35 @@ fn the_example_in_the_repository_is_a_plan() {
     for pass in &plan.passes {
         let (Run::Kernel { name, .. } | Run::Draw { fragment: name, .. }) = &pass.run;
         assert!(plan.text.contains(&format!(" {name}(")), "{name}");
+    }
+}
+
+/// The upscale's plan gives its kernel every texture and buffer it has, each the way it uses it, and its
+/// constants are the title's 48 words and four of its own.
+#[test]
+fn the_upscales_plan_and_its_kernel_fit() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/own-upscale");
+    let plan = Files::new(folder).look().unwrap().unwrap().unwrap();
+    let [pass] = &plan.passes[..] else { panic!("one pass") };
+    let Run::Kernel { name, .. } = &pass.run else { panic!("a kernel") };
+    let kernel = plan.text.split_once(&format!("kernel void {name}(")).unwrap().1.split_once(") {").unwrap().0;
+    let mut textures = Vec::new();
+    let mut buffers = Vec::new();
+    for taken in kernel.lines() {
+        let index = |what: &str| Some(taken.split_once(&format!("[[{what}("))?.1.split_once(')')?.0.parse::<usize>().unwrap());
+        textures.extend(index("texture").map(|i| (i, taken.contains("access::write"))));
+        buffers.extend(index("buffer"));
+    }
+    assert_eq!(pass.textures.iter().map(|t| (t.index, t.write)).collect::<Vec<_>>(), textures);
+    assert_eq!([0].into_iter().chain(pass.buffers.iter().map(|b| b.index)).collect::<Vec<_>>(), buffers);
+    assert_eq!(pass.words.len(), 52);
+    // What the title binds only in some of its ways, and nothing else, may be missing.
+    let maybe: Vec<_> = pass.textures.iter().filter(|t| t.maybe).map(|t| t.index).collect();
+    assert_eq!(maybe, [1, 2, 10, 11]);
+    // Both builds of the title's program are left out, and stand for each other everywhere.
+    assert_eq!(plan.programs.len(), 2);
+    for program in &plan.programs {
+        assert_eq!((program.leave.len(), program.before.len(), program.reads.len()), (1, 1, pass.inputs.len()));
     }
 }
 

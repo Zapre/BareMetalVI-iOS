@@ -48,7 +48,8 @@ fn main() -> std::process::ExitCode {
             }
         };
         for t in &pass.textures {
-            println!("  texture {} {}: {}", t.index, if t.write { "write" } else { "read" }, from(t.from));
+            let maybe = if t.maybe { ", if it is there" } else { "" };
+            println!("  texture {} {}: {}{maybe}", t.index, if t.write { "write" } else { "read" }, from(t.from));
         }
         for t in &pass.targets {
             println!("  target {}: {}", t.index, from(t.from));
