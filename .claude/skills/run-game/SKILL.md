@@ -1,54 +1,42 @@
 ---
 name: run-game
-description: Build and run the game on the native macOS host (windowed or headless), script its gamepad with BAREMETAL_KEYS, and read the run log. Use when asked to run, launch or test the game, or to check how far a change gets.
+description: Build the iPhone app on Windows, start a run on a phone over the cable with other settings, and read its log. Use when asked to build, run or test the app, or to check how far a change gets.
 ---
 
-# Run the game natively
+# Run the title on the phone
 
-Needs your own copy of the game (the folder with the title's `.exe`). Never copy any game file into the repo.
+The phone belongs to a person. Start, change or close nothing on it unless they asked for it, and never close a game they are playing. Never copy any game file, pack or package into the repository.
 
-## Build
+## First on the PC
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
-nice cargo build --release -j6 -p baremetal
+export CARGO_TARGET_DIR=<folder outside the repository>
+bash tools/ci/rust-tests.sh
+python tools/ios/ios_env.py cargo check --workspace --target aarch64-apple-ios -j 3
 ```
 
-The build is native arm64. It runs on the lifted title: `run-native.sh` lifts it with `tools/macos/lift-all.sh` on the first run (about 40 minutes, once per game build) into `~/Library/Application Support/BareMetalVI Launcher/lift/<checkout path with / replaced by _>`. `--lifted DIR` uses another lift folder, and `--relift` updates the lift. The lift holds code made from the game: keep it outside the repo.
+## Build
+
+`python tools/ios/package/package.py build --dry-run`, then without `--dry-run`. It needs a clean tree, `tools/ios/package/package.toml` and the lifted libraries (`docs/ios.md`, steps 3 and 4). The package is unsigned: a person signs and installs it. A change of settings needs no new package.
 
 ## Run
 
-- Windowed, for a person: `tools/macos/run-native.sh <game folder>`. Click the window; the keyboard drives the pad (Enter/Space = A, Esc/Backspace = B, arrows = D-pad, WASD = left stick, Tab = Menu, Q/E = shoulders, Z/C = triggers).
-- After a run: `tools/macos/run-summary.sh [runs/<date>/baremetal.log]` prints fps per 64 frames, shader refusals, dropped work, GPU errors and how the run ended (newest log by default). `run-summary.sh --compare <before.log> <after.log>` prints one before/after table of two runs (commit, fps median and last, first world frame, first binds, refusals, dropped work by kind, GPU errors, how it ended) and the refusals by cause, largest change first, with new and gone causes marked; plain text, to paste into an issue in a fenced block. A log from run-native.sh ends with `# exit code N` (and `# stopped by --seconds` when the limit stopped it). That is how the table tells a host SIGSEGV (139) from the time limit; older logs read as unknown.
-- For a tester report: `tools/macos/tester-report.sh [--out DIR] [log]` writes a gzipped copy of the log with $HOME, the user name and host names replaced (to `~/baremetal-reports/` by default, never inside the repo; the original log is untouched), prints its path and sha256, and prints an issue body for the tester-report template (Mac, commit, console model, shader converter, BAREMETAL_* variables, run-summary.sh output). It uploads nothing.
-- Headless, for agents: `tools/macos/run-native.sh --headless --seconds 120 <game folder>`, or the binary directly with `BAREMETAL_LIFT_DIR` set to an existing lift folder:
-
 ```bash
-BAREMETAL_LIFT_DIR=<lift folder> BAREMETAL_GUESS_GRAPHICS=1 BAREMETAL_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)" \
-  timeout 150 nice target/release/baremetal run --execute --headless \
-  --unimplemented zero <game folder>/<the title's exe> > run.log 2>&1
+python tools/ios/usb/capture.py state                                   # is the app there, does it run?
+python tools/ios/usb/capture.py run --seconds 300 --set NAME=VALUE      # start, wait, close, fetch the logs, summary
+python tools/ios/usb/report.py <log>                                    # the summary again, without a phone
 ```
 
-When several agents share a machine, wrap the run in `/usr/bin/lockf -k <dir>/game.lock ...` so only one game runs at a time.
+- One run at a time. Close it at once when it is over or stands still: a frozen game heats the phone for nothing.
+- For numbers, take turns: base, change, base, at one place. The power limit falls as the phone warms up.
+- `BAREMETAL_KEYS=<seconds>:<key>,...` presses keys at given times. The test app's settings switch it off with one far away.
 
-Native presentation composites two known texture planes, scaling both linearly to the window: plane 1 (UI/HUD) over plane 0 (scene), a guess about console order based on the measured title run. The composite is opaque even when the scene's alpha is zero. `BAREMETAL_PRESENT_PLANE=<n>` shows only that plane without compositing (an out-of-range index falls back to the largest); leave it unset normally. See `docs/native-host.md`, "Native present planes", for the equations and trace fields.
+## Read the log
 
-## Scripted input (`BAREMETAL_KEYS`)
+- The first lines name the build, the settings taken and how the last run ended. If it says memory, still look for `FATAL` and `unhandled`: a crash of the title can look the same.
+- `frame presented` keeps coming while pictures are made. The report about a standstill shows every thread.
+- A graphics program without a library is named once. Its things are not drawn until the PC has converted it (`docs/ios.md`, step 7).
+- `BAREMETAL_TRACE_FRAME_TIME=1` splits the time of a picture; its page is `docs/switches/BAREMETAL_TRACE_FRAME_TIME.md`.
 
-A comma-separated list of `<seconds>:<key>` presses. Key names: a letter, a digit, `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down` and the other arrows. Enter every 2 s gets past "press A". Some setup screens need `Down` then `Enter` (the default choice isn't the one that goes forward), so build the script screen by screen and check each step with an image dump (see the debug-graphics skill).
-
-To drive a headless run step by step instead, set `BAREMETAL_KEYS_FILE=<a file outside the repo>` and append one key name per line while it runs (`echo Enter >> <file>`), after checking each screen with an image dump (`BAREMETAL_TRACE_TARGETS=1 BAREMETAL_DUMP_TARGETS=<dir>,30,15`).
-
-The game saves setup choices in `~/.cache/baremetal/data/7952987A/storage`. Once setup has been completed, later runs skip it and go straight to loading the story. Delete that folder to see the setup screens again.
-
-## Reading the log
-
-- `frame presented ... frame=N`: frames keep coming (the rates to expect are in `docs/status.md`).
-- `native draws so far ... recorded= encoded=`: equal numbers mean no draws were dropped.
-- `native host drops work: ...` and unknown-format warnings: logged once per kind.
-- `dstorage: last 12.5 s requests= mb_per_s=`: loading throughput. `a status entry is still pending` means a DirectStorage request isn't completing.
-- `unhandled exception` or `fatal runtime error`: a crash. The lines just before it say where.
-
-## Where the run gets to
-
-For the state of the port, see `docs/status.md` (numbers) and `docs/ROADMAP.md` (milestones). For a number that goes in a pull request, use `tools/macos/bench.sh`, not a hand-run.
+New numbers go to `docs/status.md`, with date, build, place and settings.
