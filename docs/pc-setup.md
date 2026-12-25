@@ -93,6 +93,7 @@ its own. This is what it took on a PC with 24 threads, from the logs of the pack
 | Graphics programs | not measured from the start | 6.4 to 4.2 GB | Only in part. They need Apple's Metal Shader Converter, which may not be handed on: everybody has to install it. The shaders themselves were recorded in a run of the game; getting them out of the archives instead is not solved. |
 
 Together this is most of a day of computing, partly side by side, and about 240 GB of free space. The tools for the
-first four rows are not in this repository. INFERENCE, not measured: archives, textures, sound and films could be moved
+packs, textures and sound are in `tools/rebuild`, which makes the present packs again from the game and is a program of its own;
+it takes the films and the graphics programs as finished files. INFERENCE, not measured: archives, textures, sound and films could be moved
 into the program one after the other, and the first two save most of the space. The graphics programs are the part that
 decides whether "from the game's folder alone" is possible at all.

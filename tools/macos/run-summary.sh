@@ -142,7 +142,7 @@ function ab_report(   p, i, n, key, a, median, p5, k, windows) {
       }
     }
   }
-  # BAREMETAL_TRACE_FRAME_TIME frames in the world, for the regression gate (tools/macos/gate.sh, #58): from the
+  # BAREMETAL_TRACE_FRAME_TIME frames in the world, for a comparison of runs: from the
   # first frame of 1000 draws or more (menus and loading draw a few dozen; the world thousands) to the end.
   if (line ~ /frame time: wall=/ && (fw_n || kvnum(line, "draws") >= 1000)) {
     fw_n++

@@ -1,6 +1,7 @@
 # From an empty iPhone to the game
 
-For somebody who does this for the first time. The app comes without the game's files: you bring your own copy, made
+For somebody who does this for the first time. The pages of the app that are described here belong to the release app, whose source
+is not on this branch; here are the PC's side and the format of the set. The app comes without the game's files: you bring your own copy, made
 small enough for a phone on a computer. There are three steps:
 
 1. **Make the game set** on the computer. Once, most of a day, almost all of it waiting.
@@ -42,9 +43,10 @@ or newer, free from [python.org](https://www.python.org/downloads/).
 ### 1a. The packs
 
 The game is far too large for a phone as it is sold (about 224 GB), so every archive of it is made smaller once.
-`tools/rebuild` makes the present packs again from the game, byte for byte, by a double click; it takes a night. It needs a folder
-of lists and tools that were made from the game and therefore are not in this repository: `tools/rebuild/HOW IT WORKS.md` says
-which, and how that folder is put together. `tools/gpk-pack` turns finished packs into the form an iPhone reads fastest.
+`tools/rebuild` makes the present packs again from the game, byte for byte; it takes a night. Its window (select the folder of the game,
+press Start) is made to do the app in the same run, too. It needs a folder
+of lists and tools that were made from the game and therefore are not in this repository: [tools/rebuild/README.md](../tools/rebuild/README.md)
+says which, and how that folder is put together. `tools/gpk-pack` turns finished packs into the form an iPhone reads fastest.
 
 You are done when you have a folder with 79 files that end in `.gpk`, and beside each of them a small one that ends in
 `.gpk.done`. That small file means "this one is finished". Never make one by hand.
@@ -185,6 +187,6 @@ its SHA-256, large files also in pieces of 64 MiB. The code is `crates/baremetal
 `tools/ios/make_set.py` (the computer's side).
 
 Tried so far, on a Windows PC and with made-up game files: making a set, and the whole way through the app's own pages and
-code, with a browser in the place of the iPhone (`tools/ios/shell_check.py`): copying from a drive and over the cable,
+code, with a browser in the place of the iPhone: copying from a drive and over the cable,
 stopping, killing, damaging, repairing, a full phone, wrong folders. Not yet tried on an iPhone: steps 2 and 3 with a
 finished set, by any of the three ways.

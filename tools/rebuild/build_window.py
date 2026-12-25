@@ -20,6 +20,29 @@ SHAPES = (([(2.56, 7.04), (5.46, 7.04), (7.12, 20.74), (8.78, 7.04), (11.68, 7.0
 SMALL = (([(1.0, 4.0), (5.4, 4.0), (7.5, 20.0), (9.6, 4.0), (14.0, 4.0), (10.0, 28.0), (5.0, 28.0)], LETTERS),
          ([(16.0, 4.0), (20.0, 4.0), (20.0, 28.0), (16.0, 28.0)], LETTERS), ([(28.0, 0.0), (32.0, 0.0), (32.0, 32.0), (22.24, 32.0)], ACCENT))
 
+# What Windows is told: no special rights, it knows the scaling of each screen, long paths, the present look of dialogs.
+MANIFEST = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" name="BareMetalVI.Rebuild"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly>
+  </dependency>
+</assembly>
+'''
+
 
 def inside(shape, x, y):
     found, (lx, ly) = False, shape[-1]
@@ -68,8 +91,10 @@ def build(out):
     with tempfile.TemporaryDirectory() as work:
         with open(os.path.join(work, 'window.ico'), 'wb') as f:
             f.write(icon())
+        with open(os.path.join(work, 'window.manifest'), 'w', encoding='utf-8') as f:
+            f.write(MANIFEST)
         subprocess.run([compiler, '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-', '/warnaserror+', '/codepage:65001', '/out:' + target,
-                        '/win32icon:' + os.path.join(work, 'window.ico'), '/win32manifest:' + os.path.join(HERE, 'window', 'window.manifest'),
+                        '/win32icon:' + os.path.join(work, 'window.ico'), '/win32manifest:' + os.path.join(work, 'window.manifest'),
                         '/reference:System.dll,System.Drawing.dll,System.Windows.Forms.dll', os.path.join(HERE, 'window', 'Window.cs')], check=True)
     return target
 

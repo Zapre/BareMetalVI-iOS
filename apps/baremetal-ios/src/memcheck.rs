@@ -1,7 +1,7 @@
 //! Memory checks: the calls the system layer relies on, made through its own functions
 //! (`baremetal_platform::mem`), at the sizes a boot needs. Each step is one `RESULT mem` line.
 //!
-//! What is asked of the phone (IOS_PORT.md, "What could stop a boot"): a mapping placed at a fixed
+//! What is asked of the phone (docs/history/port-start.md, "What could stop a boot"): a mapping placed at a fixed
 //! address over part of our own reservation, a pool of pages mapped at several addresses at once
 //! (the title's physical memory is one pool, seen whole and through views), the pool at the size
 //! the title asks for, how much address space can still be reserved beside it, and a sparse file

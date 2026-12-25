@@ -1,5 +1,9 @@
 # Native macOS host
 
+> **From the original project, for the Mac.** This fork is built on Windows for the iPhone, and nobody here has a Mac to try
+> this on. What it says about the console and the title holds here too, and much code refers to it. For building
+> and running read [ios.md](ios.md).
+
 These frozen notes are organized by topic. The links in this index preserve the original section addresses. Files of the old Windows host are at the tag `last-windows-host`.
 
 This is the design and status of the host that runs baremetal on macOS with no Wine: a macOS process that maps the title's x86-64 PE image itself, binds its imports to `baremetal-hle`, and runs it. The title's code is lifted ahead of time and runs as recompiled arm64 code in an arm64 macOS process (Rosetta support was removed in #196). The recompiler plugs into the same host interfaces, and the Metal backend runs behind `baremetal-gpu`.

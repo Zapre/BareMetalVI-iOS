@@ -9,14 +9,14 @@ nothing is loaded from the internet. This page is for whoever wants to repair or
 | step | program | goes on after a stop |
 |---|---|---|
 | 1 the tools, the folders, the room; every byte of the game is read; what cannot be made is copied | `whole.py`, with the parts of `rebuild.py` | yes, a file that was read is not read again |
-| 2 the game's program, translated for ARM | `arm_program.py --game GAME --out "rebuild work/program" --jobs N` | it has to |
+| 2 the game's program, translated for ARM | `arm_program.py --game GAME --out "rebuild work/program" --jobs N --lines` | it has to |
 | 3 the files of the game | `rebuild.py`, unchanged, below `whole.py files` | yes, see below |
-| 4 the app | `app_package.py --game GAME --program "rebuild work/program" --out "BareMetal VI.ipa"` | made anew |
+| 4 the app | `app_package.py --game GAME --program "rebuild work/program/ARM program" --out "BareMetal VI.ipa"` | made anew |
 | 5 the last look: the app is whole, unsigned and has the `libgame_scarlett_master.dylib` of step 2; every file of the set is there | `whole.py` | |
 
-A step says `PROGRESS <per cent> <text>` and, when it cannot go on, `PROBLEM <what the person can do>` (several such lines are one
-text), and ends with 0 when it is finished. All else it says goes to `rebuild work/details.txt`. For a stop its input is closed;
-10 seconds later it is ended with all its helpers, so it has to be able to go on after that as well. It finds its own tools beside itself.
+A step says `PROGRESS <per cent> <seconds left, or -1> <text>` (the seconds may be left out) and, when it cannot go on, `PROBLEM <what
+the person can do>` (several such lines are one text) or, as `rebuild.py`, "This does not work yet:" with the text below it, and ends with 0 when it is finished. All else it says goes to `rebuild work/details.txt`. For a stop its input is closed;
+some seconds later it is ended with all its helpers, so it has to be able to go on after that as well. It finds its own tools beside itself.
 `rebuild work/steps.json` notes the finished app and the finished set with size and time: a later start does not make them again,
 unless `files.json` (the tools) changed.
 
@@ -31,8 +31,10 @@ In the folder lie `rebuild.py` (the program), `recipe.json` (each file: its way,
 `phonepack2_map_go_on.py` (the map's first round, able to go on after a stop), `repack_first_five.py` (the second round as it was
 for the first five picture archives: their dictionaries are xz, not zstd; `dictionaries` in the recipe). In the repository, under
 `tools/rebuild`, lie also `gather.py` (writes the recipe, puts the folder together, moves out what does not belong there, looks it over, zips it),
-`build_tools.py` (compiles the four small programs), `prove.py` (byte comparisons over parts) and the tests. Everything else in `tools/` and
-`finished/` was made from the game or by others and never goes into the repository.
+`build_tools.py` (compiles the four small programs), `prove.py` (byte comparisons over parts), the tests, and the scripts of `stage1`, `stage2` and
+`lists`. Everything else in `tools/` and `finished/` was made from the game or by others and never goes into the repository: `README.md` there
+names each thing and where it comes from. Where a script speaks of `docs/STORAGE.md`, a page of the workshop, read the heads of `phonepack2.py` and of
+the app's reader, `crates/baremetal-hle/src/modules/gpk.rs`: they describe the packs.
 
 ## Another PC
 
@@ -117,18 +119,17 @@ All of them lie in `tools/lists`. They are the reason why this folder is needed 
 `examples/prebake.rs` of the repository, with `metalirconverter.dll` of Apple's Metal Shader Converter for Windows (4.0.3, GPU family 1010, iOS 26),
 once for each kind of question: `prebake <containers> [--rect] [--dual]`, `--pairs <log> [--mesh]` for pairs of programs, `--misses <folder>`
 for what the phone asked for and did not find. `tools/ios/pack_graphics.py` then makes the two files `entries.bmc`. The 19,061 programs of the
-console as they were collected are with the recipes on the workshop's PC (`gather.py --kept`), Apple's converter is not in this folder.
+console as they were collected stay on the workshop's PC, Apple's converter is not in this folder.
 
 ### The app
 
-The app consists of our program (Rust, for the iPhone) and of the game's own program, translated ahead of time to arm64 and compiled. That translation
-came about in steps and needs the toolchains, a measured profile and 5 GB of units of the workshop's PC. It is not dependable enough for a
-double click, so it is not done here: the finished .ipa is kept by itself and carried separately. The recipe and the inputs are in
-`tools/recipes/app` below `gather.py --kept`.
+The app consists of our program (Rust, for the iPhone), its pages and pictures, and of the game's own program, translated ahead of time to
+arm64 and compiled. `arm_program.py` makes the last one from the game (step 2), `app_package.py` puts all of it together (step 4).
+No finished app is in this folder.
 
 ## Making it fit a newer set
 
 When the present set or the graphics programs change, on the workshop's PC, in the repository's `tools/rebuild`: `python gather.py recipe`, then
-`python gather.py finished`, `python gather.py clean`, `python gather.py zip`. The first one stops when a file is not what the plans say, and writes `files.json`
+`python gather.py finished`, `python gather.py clean`, `python gather.py zip`; `python gather.py --help` says which folders they want. The first one stops when a file is not what the plans say, and writes `files.json`
 anew: without that the program would call the changed tools damaged. `python gather.py look --all` and `test_rebuild.py` say if an app, a file nobody
 needs or a word about the PC it was made on is in the folder. A result folder of an older recipe can be used on: only what changed is made again.

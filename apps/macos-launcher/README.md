@@ -1,5 +1,8 @@
 # The tester launcher (macOS)
 
+> **From the original project, for the Mac.** This fork is built on Windows for the iPhone, and nobody here has a Mac to try
+> this on. The launcher fetches the original project's builds, not this fork. It is kept unchanged.
+
 A SwiftUI app for testers: pick your game folder once, pick a build, a preset or a few simple settings, and press Play. It drives the repository's own scripts and the built `baremetal` binary (`tools/macos/run-native.sh`, `run-summary.sh`, `tester-report.sh`, `lift-all.sh`, `baremetal translate --cache`); it does not reimplement them. It has no dependencies beyond the Xcode command line tools.
 
 It is a Swift package, not a Cargo crate: the workspace's `Cargo.toml` excludes this folder.

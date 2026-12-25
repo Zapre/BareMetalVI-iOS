@@ -1,0 +1,3 @@
+# What the compilers leave behind when somebody builds here by hand (build_tools.py builds outside the repository).
+target/
+__pycache__/

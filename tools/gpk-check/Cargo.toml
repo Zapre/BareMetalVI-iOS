@@ -24,10 +24,11 @@ name = "sound_check"
 path = "src/sound_check.rs"
 test = false
 
-# for tools/rebuild (the game files made again)
+# For tools/rebuild (the game files made again): what the reader gives for each stream.
 [[bin]]
 name = "dump"
 path = "../rebuild/dump.rs"
+test = false
 
 [dependencies]
 baremetal-core = { path = "../../crates/baremetal-core" }

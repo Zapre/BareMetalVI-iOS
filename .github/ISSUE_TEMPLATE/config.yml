@@ -1,5 +1,2 @@
+# No links here: they would have to be full addresses, and this repository has none yet. SUPPORT.md says where to go.
 blank_issues_enabled: true
-contact_links:
-  - name: Task board
-    url: https://github.com/orgs/BareMetalVI/projects/1
-    about: Every task by status, priority and owner. Check it before opening a new issue.

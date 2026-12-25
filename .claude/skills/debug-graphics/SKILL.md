@@ -5,6 +5,10 @@ description: Diagnose rendering problems on the native Metal host (black, green 
 
 # Debug rendering on the native host
 
+On the iPhone the same switches go into a run with `python tools/ios/usb/capture.py run --set NAME=VALUE`, and dump folders lie under `Documents/` of the app. Dumps are large and slow the phone: open them for seconds, not minutes, and only with leave of the phone's owner. A single graphics program is better looked at on the PC with `tools/shader-replay`. For things that vanish or turn black for a picture, begin with `BAREMETAL_TRACE_BLACK` and `BAREMETAL_TRACE_PLACE` (pages in `docs/switches/`).
+
+What follows was written for the Mac by the original project.
+
 Always start from evidence: dump what was drawn, then form one hypothesis. Keep dumps outside the repo, and never commit or upload them; they contain game content.
 
 ## Switches (all off by default; the full list is docs/switches.md)

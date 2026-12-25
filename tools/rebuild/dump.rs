@@ -2,8 +2,11 @@
 //! `stage2/repack.py --ready` asks it. Built with tools/gpk-check, see build_tools.py.
 #![allow(dead_code)]
 use std::io::{BufRead, Write};
+#[rustfmt::skip] // (a file of the app, in the style it has there)
 #[path = "../../crates/baremetal-hle/src/modules"]
-mod modules { pub mod gpk; }
+mod modules {
+    pub mod gpk;
+}
 use modules::gpk::{self, Pack};
 fn main() {
     gpk::use_local_overlays_only();

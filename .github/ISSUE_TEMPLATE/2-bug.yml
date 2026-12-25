@@ -1,0 +1,36 @@
+name: Bug in the code, the build or a tool
+description: Something is wrong, with a command or a test that shows it.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a fault you only see on the phone, use the phone report. Never attach or link game files.
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong
+      description: What you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: The command that shows it
+      description: The exact command, or a failing test. Put stand-ins for your own folder names.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: PC, Windows version and commit
+      placeholder: "Windows 11, 32 GB, commit abc1234, LLVM 19.1.7"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The last lines of what the command printed.
+      render: text

@@ -1,6 +1,6 @@
 ---
 name: add-hle-function
-description: Implement a missing Windows, Xbox or GDK function (or COM interface) the game calls on the native macOS host. Use when the log shows a missing, stubbed or zero-returning import, a class-not-registered COM request, or the game stalls waiting on a system call.
+description: Implement a missing Windows, Xbox or GDK function (or COM interface) the game calls, for the iPhone (and the Mac, which shares the code). Use when the log shows a missing, stubbed or zero-returning import, a class-not-registered COM request, or the game stalls waiting on a system call.
 ---
 
 # Add or fix a system call (HLE)
@@ -15,12 +15,13 @@ The game's imports are bound to Rust implementations in `crates/baremetal-hle`. 
 ## Where to put it
 
 - Xbox and GDK APIs (XGameRuntime, GameInput, DirectStorage, XMem, AcpHal audio...): `crates/baremetal-hle/src/modules/<module>.rs`, exported with `hle_export!`.
-- Win32 and C runtime on macOS: `crates/baremetal-hle/src/host_posix/` (`ucrt/` for the C runtime, `wasapi.rs` and `xaudio2.rs` for audio, `files.rs`, `sync.rs`, `system.rs`).
+- Win32 and C runtime on Apple systems: `crates/baremetal-hle/src/host_posix/` (`ucrt/` for the C runtime, `wasapi.rs` and `xaudio2.rs` for audio, `files.rs`, `sync.rs`, `system.rs`).
 - Copy the patterns already in those files: the calling convention (`extern "system"`), HRESULT constants, COM vtables.
 
 ## Rules
 
 - Implement what the game actually uses, found from a trace, not the whole API. Log anything unexpected once (`warn_once`-style), never silently.
-- Mark behaviour you had to infer in the code, with a comment that cites the issue number; put the investigation notes in the issue.
+- Mark behaviour you had to infer in the code, with a comment that says it is a guess; put the notes of the hunt in the issue.
 - Add a unit test for the behaviour; there is a probe harness in `crates/baremetal-hle/tests/native_probe.rs` for running a call the way the title does.
-- Check: `cargo test -p baremetal-hle -p baremetal` and `tools/macos/clippy-macos.sh`.
+- Check: `python tools/ios/ios_env.py cargo check -p baremetal-hle --target aarch64-apple-ios -j 3`, and the tests of what you touched. Put logic that needs no Apple call into a function of its own, so that a test on Windows reaches it.
+- On the phone there is no other process, no new executable memory and no path outside the app's folder. What needs one of these must fail as the console would.

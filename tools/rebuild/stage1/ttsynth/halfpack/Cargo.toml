@@ -1,0 +1,16 @@
+[package]
+name = "halfpack"
+version = "0.1.0"
+edition = "2024"
+description = "Half-resolution copies of single-level BC textures for tools/rebuild (encoder side, for the PC only)."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ttsynth = { path = ".." }
+intel_tex_2 = "0.4"
+bcdec_rs = "0.2"
+flate2 = "1"
+rayon = "1"
+
+[workspace]

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Proofs over parts of the archives that are too large for a whole try-out: made again and compared byte for byte with what
-the workshop's PC still has. It is not in the folder; it works with the tools there (REBUILD_TOOLS names others). Run it with their Python:
+the workshop still has. It is not in the folder; it works with the tools there: REBUILD_FOLDER names it. Run it with their Python:
 
   prove.py sound --files 60 --threads 1                sounds of audio.rpf and story000.rpf, spread over all sizes
   prove.py part --at 20000 --mb 100 --threads 1         parts of levels.rpf, or --archive: round 1 of the beginning, round 2 at MB 20000
   prove.py order                                        the whole map in the order of the phone, its SHA-256
 
---port D:/port has the originals of the first round (phonepack, gta6-port/derive), --set the finished set (whole-set; whole-set-sharp for pictures)."""
+--port (REBUILD_WORKSHOP) has the originals of the first round (phonepack, gta6-port/derive), --set the finished packs of the set, --work a folder for the try-outs."""
 import argparse
 import hashlib
 import json
@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-HERE = os.environ.get('REBUILD_TOOLS') or 'H:/BareMetal VI rebuild/tools'
+HERE = os.path.join(os.environ.get('REBUILD_FOLDER', ''), 'tools')
 ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith('PYTHON')}
 ENV.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', LIBOPUS=os.path.join(HERE, 'bin', 'opus.dll'), LIBDEFLATE=os.path.join(HERE, 'bin', 'libdeflate.dll'))
 HEAD, ROW, BLOCK = struct.Struct('<4sIQIIQQQ'), struct.Struct('<QIIQIBBBx'), struct.Struct('<QII')
@@ -213,10 +213,10 @@ def order(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('what', choices=('sound', 'part', 'order'))
-    p.add_argument('--game', default=os.path.join(os.path.expanduser('~'), 'Downloads', 'Grand Theft Auto VI', 'GTA-VI').replace('\\', '/'))
-    p.add_argument('--port', default='D:/port')
-    p.add_argument('--set', default='C:/port/whole-set')
-    p.add_argument('--work', default='H:/BareMetal VI rebuild/try-out/prove')
+    p.add_argument('--game', default=os.environ.get('REBUILD_GAME'), required='REBUILD_GAME' not in os.environ)
+    p.add_argument('--port', default=os.environ.get('REBUILD_WORKSHOP'), required='REBUILD_WORKSHOP' not in os.environ)
+    p.add_argument('--set', required=True)
+    p.add_argument('--work', required=True)
     p.add_argument('--archive', default='levels.rpf')
     p.add_argument('--threads', type=int, default=1)
     p.add_argument('--files', type=int, default=20)

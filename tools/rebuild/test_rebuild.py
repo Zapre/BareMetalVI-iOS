@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""python -B test_rebuild.py: the parts of rebuild.py and gather.py that need no game, and a look at the folder itself if it is there
-(REBUILD_FOLDER names another one; "none" leaves it out)."""
+"""python -B test_rebuild.py: the parts of rebuild.py and gather.py that need no game, and a look at the finished folder if
+REBUILD_FOLDER names it."""
 import hashlib
 import io
 import json
@@ -240,7 +240,7 @@ class Bench(unittest.TestCase):
         mine = f'C:{slash}Users{slash}somebody{slash}port'
         for name, data, words in (('finished/BareMetalVI-9.ipa', b'', 'an app'), ('finished/films.bin', app.getvalue(), 'an app'), ('tools/lists/a.IPA', b'', 'an app'),
                                   ('tools/bin/opus.dll', b'x' * 99 + mine.encode() + b'x', 'somebody'), ('tools/bin/opus.dll', b'y' + mine.encode('utf-16le'), 'somebody'),
-                                  ('tools/bin/opus.dll', b'MZ' + mine.encode('utf-16le'), 'somebody'), ('tools/python/a.py', b'"D:/port/tools/x"', 'D:/port'),
+                                  ('tools/bin/opus.dll', b'MZ' + mine.encode('utf-16le'), 'somebody'), ('tools/python/a.py', b'"D:' + b'/port/tools/x"', 'D:' + '/port'),
                                   ('tools/python/a.py', mine.replace(slash, 2 * slash).encode(), 'somebody'), ('tools/lists/hot.txt', f'G:{slash}Things{slash}a.rpf'.encode(), 'Things'),
                                   ('READ ME FIRST.txt', b'write to some.one@example.org', 'example.org'), ('tools/bin/a.dll', b'x 00001234-0123456789ABCDEF x', '00001234'),
                                   ('tools/gather.py', b'', 'does not need'), ('tools/recipes/app/x.sh', b'', 'does not need'), ('tools/libs1/numpy/lib/tests/a.py', b'', 'does not need'),
@@ -265,9 +265,9 @@ class Bench(unittest.TestCase):
                          {'finished/a.ipa': b'another', 'finished/a.ipa.' + hashlib.sha256(b'app').hexdigest()[:8]: b'app', 'tools/recipes/app/older/a.ipa': b'older'})
 
     def test_the_real_folder(self):
-        folder = os.environ.get('REBUILD_FOLDER', 'H:/BareMetal VI rebuild')
+        folder = os.environ.get('REBUILD_FOLDER', '')
         if not os.path.isdir(folder):
-            self.skipTest(f'no {folder}')
+            self.skipTest('REBUILD_FOLDER names no folder')
         self.assertEqual(gather.look_over(folder), [])
 
     def test_the_map_in_the_order_of_the_phone(self):

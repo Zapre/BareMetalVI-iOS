@@ -700,10 +700,16 @@ fn page(root: &Path) -> Result<String> {
                 Some((first, rest)) if first.starts_with("# ") => rest,
                 _ => text.as_str(),
             };
-            let _ = writeln!(s, "{}\n", body.trim());
+            let _ = writeln!(s, "{}\n", note_links(body.trim()));
         }
     }
     Ok(format!("{}\n", s.trim_end()))
+}
+
+/// A note's links, as they must read from the folder above the note.
+fn note_links(text: &str) -> String {
+    text.replace("](BAREMETAL_", "](switches/BAREMETAL_")
+        .replace("](../", "](")
 }
 
 /// A table cell: `|` escaped everywhere, `<` and `>` escaped outside code spans.
@@ -927,6 +933,14 @@ mod tests {
         let unregistered = format!("{reads}std::env::var(\"BAREMETAL_NOT_IN_THE_REGISTRY\");\n");
         std::fs::write(root.join("reads.rs"), unregistered).unwrap();
         assert!(check(&root, false).is_err());
+    }
+
+    #[test]
+    fn links_of_a_note_work_in_the_page() {
+        assert_eq!(
+            note_links("[a](BAREMETAL_A.md), [b](../switches.md), [c](https://x.org/../y)"),
+            "[a](switches/BAREMETAL_A.md), [b](switches.md), [c](https://x.org/../y)"
+        );
     }
 
     #[test]

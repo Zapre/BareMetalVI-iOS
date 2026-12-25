@@ -94,8 +94,9 @@ class Runs(Bench):
         self.assertEqual([self.details().count(f'unit {n} made') for n in range(20)], [1] * 20)
 
     def test_a_step_that_fails_says_why(self):
-        code, events, _ = self.run_it(STAND_IN_BREAK='arm_program.py')
-        self.assertEqual((code, events[-1]), (1, ('problem', {'text': 'The stand-in was told to fail.'})))
+        for step in ('arm_program.py', 'app_package.py'):
+            code, events, _ = self.run_it(STAND_IN_BREAK=step)
+            self.assertEqual((code, events[-1]), (1, ('problem', {'text': 'The stand-in was told to fail.'})))
         os.remove(os.path.join(self.home, 'tools', 'arm_program.py'))
         self.assertIn('missing', self.run_it()[1][-1][1]['text'])
 
@@ -157,7 +158,7 @@ class Choices(Bench):
         with mock.patch.object(rebuild, 'filesystem', lambda _: 'FAT32'):
             self.assertRaisesRegex(whole.Problem, 'FAT32', whole.choose_place, self.out, self.game, self.rec)
         with mock.patch.object(whole, 'free', lambda _: 5e9):
-            self.assertRaisesRegex(whole.Problem, r'not enough room .* 12\.0 GB are needed, 5\.0 GB are free', whole.choose_place, self.out, self.game, self.rec)
+            self.assertRaisesRegex(whole.Problem, r'not enough room .* 11\.0 GB are needed, 5\.0 GB are free', whole.choose_place, self.out, self.game, self.rec)
 
     def test_the_usual_place_is_never_in_the_folder_that_is_carried(self):
         beside = os.path.join(self.at, whole.RESULT)

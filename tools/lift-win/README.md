@@ -1,6 +1,6 @@
 # Lifting and building the lifted code on a Windows PC (no Mac, no Apple SDK)
 
-The Windows counterpart of `tools/macos/lift-all.sh`. Owner: the lifter track (`IOS_PORT.md`).
+The Windows counterpart of `tools/macos/lift-all.sh`. Owner: the lifter track (`docs/history/port-start.md`).
 
 ```
 set BAREMETAL_RENDER_SCALE=0.5                    (the phone's display values: see below)

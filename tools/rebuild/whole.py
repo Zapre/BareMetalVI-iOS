@@ -10,14 +10,15 @@
 The steps are programs of their own beside this one, each can be stopped at any moment and goes on when it is started again:
 
   1 the tools, the room, every byte of the game      here, with the parts of rebuild.py
-  2 the game's program, translated for ARM           arm_program.py --game GAME --out FOLDER --jobs N
+  2 the game's program, translated for ARM           arm_program.py --game GAME --out FOLDER --jobs N --lines
   3 the files of the game                            rebuild.py, as it is
   4 the app                                          app_package.py --game GAME --program FOLDER --out "FOLDER/BareMetal VI.ipa"
   5 the last look at everything                      here
 
-What a step says on its output: "PROGRESS <per cent> <text>" and "PROBLEM <what the person can do>" (more than one such line is
-one text). Everything else goes to "rebuild work/details.txt". It ends with 0 when it is finished. When it has to stop its input
-is closed, and some seconds later it is ended by force.
+What a step says on its output: "PROGRESS <per cent> <seconds left, or -1> <text>" (the seconds may be left out) and "PROBLEM <what
+the person can do>" (more than one such line is one text; "This does not work yet:" with the text below it is taken as well).
+Everything else goes to "rebuild work/details.txt". It ends with 0 when it is finished. When it has to stop its input is closed,
+and some seconds later it is ended by force.
 
 What this program says to the window (--window): a line for each event, a name and fields with tabs between them, see `Lines`."""
 
@@ -46,7 +47,7 @@ import rebuild
 APP, RESULT, NEXT = 'BareMetal VI.ipa', 'BareMetal VI for iPhone', 'NEXT STEPS.txt'
 STEPS = ('Checking your game', "Translating the game's program for ARM", "Making the game's files", 'Putting the app together', 'Checking the result')
 LIBRARY = 'libgame_scarlett_master.dylib'  # the game's own program, translated
-ARM_WORK, ARM_ROOM = 21000, 8e9  # seconds of one core for step 2, and what it needs on the drive; measured on 11 and 16 December: 12,000 and 20,300, 4 GB
+ARM_WORK, ARM_ROOM = 21000, 7e9  # seconds of one core for step 2, and what it needs on the drive; measured on 11 and 16 December: 12,000 and 20,300; up to 6 GB and 1 GB that has to stay free
 APP_ROOM = 1e9
 PATIENCE = 10  # seconds between the wish to stop and the end by force
 NEXT_STEPS = (
@@ -300,8 +301,9 @@ class Whole:
         self.note(f'--- step {number}: {STEPS[number - 1]}')
         self.at(0, '')
 
-    def at(self, percent, text=None):
-        """The present step is `percent` done. Time left: from its real speed once there is one, from the plan before."""
+    def at(self, percent, text=None, seconds=None):
+        """The present step is `percent` done. Time left: what the step says itself, or from its real speed once there is one, from the
+        plan before."""
         n, now, part = self.number - 1, time.monotonic(), max(0.0, min(1.0, percent / 100))
         if now - self.tick > 60:  # the PC slept, or this program stood still
             self.slept += now - self.tick
@@ -314,6 +316,8 @@ class Whole:
             real = spent / gained * (1 - part)
             trust = min(1.0, gained / 0.03, spent / 600)
             here = trust * real + (1 - trust) * here
+        if seconds is not None:
+            here = seconds
         self.done[n] = part
         whole = sum(self.plan)
         self.left = here + sum(self.plan[self.number:])
@@ -335,7 +339,7 @@ class Whole:
 
     # -- a step that is a program of its own
 
-    def program(self, args, percent=(0, 100)):
+    def program(self, args, percent=(0, 100), patience=PATIENCE):
         """Runs it and passes on what it says. Raises Problem with its own words, or with ours when it had none."""
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith('PYTHON')}
         work = os.path.join(self.to, rebuild.WORK)
@@ -343,7 +347,7 @@ class Whole:
         self.note('run ' + subprocess.list2cmdline(args))
         self.child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=work, text=True, encoding='utf-8', errors='replace',
                                       creationflags=0x200 if os.name == 'nt' else 0)  # a group of its own: Ctrl+C is this program's to handle
-        said, problem, tail, deadline, child = queue.SimpleQueue(), [], [], None, self.child
+        said, problem, tail, deadline, child = queue.SimpleQueue(), [], [], None, self.child  # tail: what it says after its last words began
 
         def listen():
             try:
@@ -354,7 +358,7 @@ class Whole:
             said.put(None)
         threading.Thread(target=listen, daemon=True).start()
         try:
-            shown = 0.0
+            shown, seconds = 0.0, None
             while True:
                 try:
                     line = said.get(timeout=0.5)
@@ -365,20 +369,23 @@ class Whole:
                 if line is None:
                     break
                 line = line.rstrip()
-                if m := re.match(r'PROGRESS +([\d.]+) *%? *(.*)', line):
+                if m := re.match(r'PROGRESS +([\d.]+) *%? *(-?\d+(?= ))? *(.*)', line):
+                    seconds = float(m[2]) if m[2] and m[2] != '-1' else None
                     shown = percent[0] + (percent[1] - percent[0]) * min(100.0, float(m[1])) / 100
                     if not self.stopping:
-                        self.at(shown, m[2])
+                        self.at(shown, m[3], seconds)
                 elif line.startswith('PROBLEM '):
                     problem.append(line[8:])
                     self.note(line)
                 elif line:
                     self.note(line)
-                    tail = tail[-20:] + [line]
+                    tail.append(line)
+                    if line.startswith(('This does not work yet', 'Something went wrong', 'The drive is full', 'Windows says')):
+                        problem = tail = [line]  # its last words, up to its end
                 elif not self.stopping and time.monotonic() - self.tick > 5:
-                    self.at(shown)
+                    self.at(shown, None, seconds)
                 if self.stopping and deadline is None:
-                    deadline = time.monotonic() + PATIENCE
+                    deadline = time.monotonic() + patience
                     self.tell('stopping', text='Stopping. This can take some seconds.')
                     try:
                         child.stdin.close()
@@ -396,7 +403,7 @@ class Whole:
             raise KeyboardInterrupt
         if code:
             self.gone()
-            raise Problem('\n'.join(problem) or f'"{STEPS[self.number - 1]}" did not work. Start again: it goes on at the same place. '
+            raise Problem(plain('\n'.join(problem)) or f'"{STEPS[self.number - 1]}" did not work. Start again: it goes on at the same place. '
                           'If it stops here again, send "details.txt" from the folder "rebuild work" to whoever helps you.')
 
     def kill(self):
@@ -420,7 +427,9 @@ class Whole:
                 raise Problem(f'The drive with {what} is not connected any more ({os.path.splitdrive(folder)[0] or folder}). Connect it again, then start again: it goes on.')
 
     def python(self, script, *args):
-        path = os.path.join(HERE, script)
+        path = os.path.join(HERE, 'arm', script)  # where make_arm.py puts the two of the app
+        if not os.path.isfile(path):
+            path = os.path.join(HERE, script)
         if not os.path.isfile(path):
             raise Problem(f'A part of this program is missing (tools/{script}). Copy the whole folder "{os.path.basename(rebuild.HOME)}" again, with everything in it.')
         return [sys.executable, '-B', path, *map(str, args)]
@@ -460,7 +469,7 @@ class Whole:
         ready = self.marked('app', app)
         self.begin(2)
         if not ready:
-            self.program(self.python('arm_program.py', '--game', self.game, '--out', arm, '--jobs', max(1, min(self.threads, int(rebuild.memory() / 1.5e9)))))
+            self.program(self.python('arm_program.py', '--game', self.game, '--out', arm, '--jobs', max(1, min(self.threads, int(rebuild.memory() / 1.6e9))), '--lines'), patience=2)
         self.end()
         self.begin(3)
         listed = os.path.join(self.to, rebuild.SET, 'set.json')
@@ -472,7 +481,7 @@ class Whole:
         self.end()
         self.begin(4)
         if not ready:
-            self.program(self.python('app_package.py', '--game', self.game, '--program', arm, '--out', app))
+            self.program(self.python('app_package.py', '--game', self.game, '--program', libraries(arm), '--out', app, '--lines'), patience=2)
         self.end()
         self.begin(5)
         self.look(app, None if ready else arm)
@@ -536,6 +545,14 @@ class Whole:
         wrong = [k for k, row in listed.items() if rebuild.size(os.path.join(self.to, rebuild.SET, make_set.flat(k))) != row['bytes']]
         if not listed or wrong:
             raise Problem(f'{len(wrong) or "All"} of the finished files are missing or were changed{", for example " + make_set.flat(wrong[0]) if wrong else ""}. Start again: what is missing is made again.')
+
+
+def libraries(arm):
+    """The folder in the result of step 2 with the translated program."""
+    found = [at for at, _, names in os.walk(arm) if LIBRARY in names]
+    if len(found) != 1:
+        raise Problem('The translated program is not there. Start again: it is made anew.')
+    return found[0]
 
 
 def app_right(path, arm=None, told=lambda part: None):

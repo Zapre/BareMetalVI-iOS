@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """Puts the folder "BareMetal VI rebuild" together: the tools rebuild.py needs, each file's recipe and what is known of the result.
+README.md says in which order.
 
-  gather.py recipe [--to FOLDER] [--port D:/port]   tools/recipe.json, the notes (.done), the order of the map, the program itself
-  gather.py finished [--to FOLDER]                  copies what cannot be made from the game alone (about 7 GB) to "finished"
-  gather.py tools --built FOLDER                    takes the programs of build_tools.py
-  gather.py clean                                   moves what the program does not need to --kept, then looks the folder over
-  gather.py look [--all]                            is anything in it that has no business there? --all: the large files, too
-  gather.py zip                                     the whole folder as one .zip beside it, read back and compared
-  gather.py app                                     what the app itself was built from: --kept/tools/recipes/app
+From this source, for everybody:
+  gather.py program --to FOLDER                     the scripts of this source, each in its place
+  gather.py tools --to FOLDER --built FOLDER        takes the programs of build_tools.py
+  gather.py sums --to FOLDER                        tools/files.json: the sum of every file, which rebuild.py compares at each start
+  gather.py clean --to FOLDER --kept FOLDER         moves what the program does not need to --kept, then looks the folder over
+  gather.py look --to FOLDER [--all]                is anything in it that has no business there? --all: the large files, too
+  gather.py zip --to FOLDER                         the whole folder as one .zip beside it, read back and compared
+
+Only in the workshop, where the present set was made (--port, --kept):
+  gather.py recipe                                  tools/recipe.json, the notes (.done), the order of the map, the program itself
+  gather.py finished                                copies what cannot be made from the game alone (about 7 GB) to "finished"
 
 The folder is meant to be carried away, to another PC: only the program and what it needs. No app (.ipa) is ever put into it, and
 nothing that tells whose PC it was made on. `look` says what is wrong, and `test_rebuild.py` asks it as well.
 
-For the workshop's PC, where the present set was made: it reads the lists and logs of that work under --port. Everything it
-writes is made from the game or describes it, so it belongs on the owner's drives and never into the repository. Run it
-again when the present set changes; only what differs is written. Its own notes, the recipes of films, graphics and app, and the
-tools as they were first copied lie in --kept.
+`recipe` and `finished` read the lists and logs of the work on the present set. Everything they write is made from the game or
+describes it, so it belongs on the owner's drives and never into the repository. Run them again when the present set changes; only what differs is
+written. The notes of this tool lie in --kept.
 
-The large tools (Python, the packers of 10, 23 and 24 December, the lists) were copied once; `TOOLS` says from where."""
+The folders can be named once for all: REBUILD_FOLDER (--to), REBUILD_WORKSHOP (--port), REBUILD_KEPT (--kept), REBUILD_GAME (--game)."""
 
 import argparse
 import fnmatch
@@ -32,23 +36,18 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# What lies in tools/ and where it was: folder there -> (folder below --port, what)
-TOOLS = {
-    'stage1': ('gta6-port/tools', 'the first round, 10 December: phonepack2.py, gpk_post.py, awc_reencode.py, prdx.py, bcert/bcert.dll, ttsynth/halfpack'),
-    'libs1': ('gta6-port/.venv/Lib/site-packages', 'numpy 2.5.5, zstandard 0.26.0, deflate 0.9.0: other versions give other bytes'),
-    'stage2': ('energy/swap-ready/forms/tools', 'the second round, 23 and 24 December: repack.py, reduced.py, prdx.py'),
-    'libs2': ('the user\'s site-packages', 'numpy 2.4.3, zstandard 0.25.0'),
-    'lists': ('energy/whole-pack-work, energy/swap-ready/forms, energy/films-out, gta6-port/derive', 'which streams are kept sharp, quick or left out; films; sounds'),
-    'bin': ('energy/whole-pack-work/bin, energy/swap-ready/forms/target/release, tools', 'gpk_check.exe, dump.exe, libdeflate.dll, opus.dll'),
-    'python': ('Python 3.14.6', 'python.org, without its tests'),
+ROOT = os.path.join(HERE, '..', '..')
+# The scripts of this source: place in the folder -> file. The five with True have the ends of lines of Windows there, as on the
+# day the present set was made: then they are the same files byte for byte, and a run that was stopped can go on with them.
+SOURCES = {
+    'tools/rebuild.py': ('rebuild.py', False), 'tools/whole.py': ('whole.py', False), 'tools/arm/arm_program.py': ('arm_program.py', False),
+    'tools/arm/app_package.py': ('app_package.py', False), 'tools/HOW IT WORKS.md': ('HOW IT WORKS.md', False),
+    'tools/make_set.py': ('../ios/make_set.py', False), 'tools/words.json': ('../../crates/baremetal-setup/src/words.json', False),
+    'tools/stage1/phonepack2_map_go_on.py': ('phonepack2_map_go_on.py', False), 'tools/stage2/repack_first_five.py': ('repack_first_five.py', False),
+    **{f'tools/stage1/{n}.py': (f'stage1/{n}.py', True) for n in ('phonepack2', 'phonepack2_map', 'gpk_post', 'awc_reencode', 'awc_format')},
+    **{f'tools/stage2/{n}.py': (f'stage2/{n}.py', False) for n in ('repack', 'reduced')},
+    **{f'tools/stage{n}/prdx.py': ('../gpk-pack/prdx.py', False) for n in (1, 2)},
 }
-# The app: units and libraries as one packed file each, the rest as they are. Name there -> folder or file below --port.
-APP_PACKED = {'1-fixes-aw': 'bmvi-lift/fixes/aw/game_scarlett_master', '2-lift-release-units': 'energy/lift-release-units', '3-lift-release-stream': 'energy/lift-release-stream',
-              '4-sound-units': 'energy/target-sound/sound-units', '5-units-strict': 'energy/hot2-work/units-strict', '6-units2': 'energy/real-speed-work/units2',
-              '7-loader-units': 'energy/loader-work/units', 'lift-real-speed2': 'energy/lift-real-speed2', 'lift-loader': 'energy/lift-loader', 'lift-bink-strict': 'energy/lift-bink/strict'}
-APP_FILES = {'loader-lift.sh': 'energy/loader-work/lift.sh', 'make-next6.sh': 'energy/release/next6/run-2.sh', 'check_package.py': 'energy/release/next6/check_package.py',
-             'profile.py': 'energy/release/next6/profile.py', 'own_id.py': 'ios/tools-phone/release/own_id.py', 'profile-dec24962.profdata': 'energy/pgo-work/next/runs/dec24962/nofmt.profdata',
-             'profile-dec24962.crates': 'energy/pgo-work/next/runs/dec24962/nofmt.crates', 'BM2141.ipa': 'C:/port/ios/out/BM2141.ipa'}
 WORDS = [('levels.rpf', 'The map'), ('audio.rpf', 'Sound and voices'), ('movies.rpf', 'Film clips'), ('shaders.rpf', 'Graphics programs of the console'),
          ('anim.rpf', 'Movements'), ('navmeshes.rpf', 'Ways for people and cars'), ('packs.rpf', 'Things and clothes'), ('core_bvh4', 'Shapes for light'),
          ('_bvh4', 'Shapes for light'), ('story000_script', 'The story\'s program'), ('script.rpf', 'The game\'s program'), ('story000.rpf', 'The story'),
@@ -60,7 +59,7 @@ XZ_DICTIONARIES = {'data/ttdb/' + n + '.ttpf' for n in ('terrain/ttdb_terrain_im
 WHOLE = ('ui', 'graphics', 'lighting', 'vfx')  # nothing was halved in these folders
 
 # What the folder holds, everything else is moved away: patterns of paths below it. `*` does not end at a folder.
-NEEDED = ['READ ME FIRST.txt', 'BareMetal VI Rebuild.exe', 'If the window does not open.cmd', 'finished/*', 'tools/HOW IT WORKS.md', 'tools/bin/*', 'tools/lists/*', 'tools/markers/*.done', 'tools/python/*', 'tools/libs1/*', 'tools/libs2/*',
+NEEDED = ['READ ME FIRST.txt', 'BareMetal VI Rebuild.exe', 'If the window does not open.cmd', 'finished/*', 'tools/arm/*', 'tools/app/*', 'tools/HOW IT WORKS.md', 'tools/bin/*', 'tools/lists/*', 'tools/markers/*.done', 'tools/python/*', 'tools/libs1/*', 'tools/libs2/*',
           *('tools/' + n for n in ('whole.py', 'arm_program.py', 'app_package.py', 'rebuild.py', 'make_set.py', 'words.json', 'recipe.json', 'files.json', 'map-head.bin', 'map-order.json', 'map-runs.bin')),
           *('tools/stage1/' + n for n in ('phonepack2.py', 'phonepack2_map.py', 'phonepack2_map_go_on.py', 'gpk_post.py', 'awc_reencode.py', 'awc_format.py', 'prdx.py', 'bcert/bcert.dll')),
           *('tools/stage1/ttsynth/halfpack/target/release/' + n for n in ('halfpack.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')),
@@ -164,7 +163,7 @@ def files(tools):
     print(f'files.json: {len(out)} files, {sum(v[0] for v in out.values()) / 1e6:.0f} MB')
 
 
-def recipe(port, tools, game, kept):
+def recipe(port, tools, game, kept, map_pack):
     expected = json.load(open(f'{port}/energy/whole-proof/expected.json', encoding='utf-8'))
     log, archives, programs = first_round(port), [], []
     for name, row in expected['game'].items():
@@ -172,7 +171,7 @@ def recipe(port, tools, game, kept):
             programs.append({'name': name, 'bytes': row['size'], 'sha256': row['sha256']})
         if row['kind'] not in ('pack', 'map'):
             continue
-        source = row.get('source') or 'C:/port/whole-set/levels.rpf.gpk'
+        source = row.get('source') or map_pack
         first, second = ways(name)
         size, digest = row['files'][''] if 'files' in row else (os.path.getsize(source), known_sha(source, kept))
         note = json.load(open(source + '.done'))
@@ -238,7 +237,7 @@ def known_sha(path, kept):
     return digest
 
 
-def map_order(port, tools):
+def map_order(port, tools, backup):
     """The map on the iPhone came in portions: the same content in another order. Its head with the tables, and the stretches."""
     sys.path.insert(0, f'{port}/release-ui/final')
     sys.path.insert(0, f'{port}/energy/map-plan/portions')
@@ -263,51 +262,45 @@ def map_order(port, tools):
         raise SystemExit('the map: another length')
     write(f'{tools}/map-head.bin', head)
     write(f'{tools}/map-runs.bin', runs)
-    write(f'{tools}/map-order.json', json.dumps({'bytes': total, 'sha256': known_order(port, total)}).encode())
+    write(f'{tools}/map-order.json', json.dumps({'bytes': total, 'sha256': known_order(backup, total)}).encode())
     put(f'{port}/energy/map-plan/portions/map/portion-1.gpk.done', f'{tools}/markers/levels.rpf.gpk.phone.done')
     print(f'the order of the map: {len(head) / 1e6:.0f} MB of tables, {len(runs) // 16} stretches')
 
 
-def known_order(port, total):
+def known_order(backup, total):
     """The sum of the map in that order, from the list of the backup's set, if there is one."""
-    for path in glob.glob('H:/BareMetal VI backup/**/set.json', recursive=True):
+    for path in glob.glob(f'{backup}/**/set.json', recursive=True) if backup else ():
         for row in json.load(open(path, encoding='utf-8'))['files']:
             if row['path'] == 'levels.rpf.gpk' and row['bytes'] == total:
                 return row['sha256']
     return None
 
 
-def program(port, home, tools):
-    root = os.path.join(HERE, '..', '..')
-    for name in ('rebuild.py', 'whole.py', 'arm_program.py', 'app_package.py'):
-        put(os.path.join(HERE, name), f'{tools}/{name}')
+def program(home):
+    """The scripts of this source, and Microsoft's runtime library beside the programs that need it."""
+    for name, (source, windows) in SOURCES.items():
+        with open(os.path.join(HERE, *source.split('/')), 'rb') as f:
+            data = f.read().replace(b'\r\n', b'\n')
+        put_data(f'{home}/{name}', data.replace(b'\n', b'\r\n') if windows else data)
     import build_window
     build_window.build(home)
-    put(os.path.join(HERE, 'phonepack2_map_go_on.py'), f'{tools}/stage1/phonepack2_map_go_on.py')
-    put(os.path.join(HERE, 'repack_first_five.py'), f'{tools}/stage2/repack_first_five.py')
-    # These programs need Microsoft's C++ library, which a fresh Windows does not have: beside each of them.
-    for folder, names in (('bin', ('vcruntime140.dll',)), ('stage1/ttsynth/halfpack/target/release', ('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll'))):
-        for name in names:
-            put(f'{os.environ["SystemRoot"]}/System32/{name}', f'{tools}/{folder}/{name}')
-    # levels.rpf was the first one, made with the tool as it was at 13:29 on 10 December: it packs some streams with other settings.
-    put(f'{port}/gta6-port/derive/phonepack2_before_rawsplit.py', f'{tools}/stage1/phonepack2_map.py')
-    put(os.path.join(HERE, 'HOW IT WORKS.md'), f'{tools}/HOW IT WORKS.md')
     for name in ('If the window does not open.cmd', 'READ ME FIRST.txt'):
         with open(os.path.join(HERE, name), encoding='utf-8') as f:
-            write(f'{home}/{name}', f.read().replace('\n', '\r\n').encode())
-    put(os.path.join(root, 'tools', 'ios', 'make_set.py'), f'{tools}/make_set.py')
-    put(os.path.join(root, 'crates', 'baremetal-setup', 'src', 'words.json'), f'{tools}/words.json')
-    beside = lambda *way: "__import__('os').path.join(__import__('os').path.dirname(__import__('os').path.abspath(__file__)), " + ', '.join(map(repr, way)) + ')'
-    # The only places in the tools with a fixed folder in them.
-    for file, old, new in (('stage2/reduced.py', "ctypes.CDLL('D:/port/gta6-port/tools/bcert/bcert.dll')", f"ctypes.CDLL({beside('..', 'stage1', 'bcert', 'bcert.dll')})"),
-                           ('stage2/repack.py', "'D:/port/tools/libdeflate/libdeflate.dll'", beside('..', 'bin', 'libdeflate.dll')),
-                           ('stage1/awc_format.py', "r'D:\\port\\tools\\libopus\\opus.dll'", beside('..', 'bin', 'opus.dll'))):
-        path = f'{tools}/{file}'
-        text = open(path, encoding='utf-8', newline='').read()
-        if old in text:
-            write(path, text.replace(old, new).encode())
-        elif new not in text:
-            raise SystemExit(f'{file} is another one')
+            put_data(f'{home}/{name}', f.read().replace('\n', '\r\n').encode())
+    # These programs need Microsoft's C++ library, which a fresh Windows does not have: beside each of them.
+    for folder, names in (('bin', ('vcruntime140.dll',)), ('stage1/ttsynth/halfpack/target/release', ('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll'))):
+        for name in names if os.name == 'nt' else ():
+            put(f'{os.environ["SystemRoot"]}/System32/{name}', f'{home}/tools/{folder}/{name}')
+
+
+def put_data(path, data):
+    """Writes a file unless the same bytes are there."""
+    if os.path.exists(path):
+        with open(path, 'rb') as f:
+            if f.read() == data:
+                return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write(path, data)
 
 
 def clips(port, tools):
@@ -326,38 +319,6 @@ def clips(port, tools):
         elif os.path.exists(target):
             os.remove(target)
     print(f'{kept} clips of the first round')
-
-
-def app_inputs(port, kept):
-    """Each packed folder is read back and compared with its source. One that is packed already and did not change stays."""
-    import io
-    import tarfile
-    import zstandard
-    folder = f'{kept}/tools/recipes/app/lift-inputs'
-    os.makedirs(folder, exist_ok=True)
-    note = f'{folder}/inputs.json'
-    known = json.load(open(note)) if os.path.exists(note) else {}
-    for name, place in APP_PACKED.items():
-        source, target = f'{port}/{place}', f'{folder}/{name}.tar.zst'
-        names = sorted(e.name for e in os.scandir(source) if e.is_file())
-        if name in known and known[name]['source'] == source and known[name]['files'] == len(names) and os.path.exists(target):
-            print(f'{name}: there')
-            continue
-        with open(target + '.new', 'wb') as f, zstandard.ZstdCompressor(level=15, threads=2).stream_writer(f, closefd=False) as z, tarfile.open(fileobj=z, mode='w|') as t:
-            for n in names:
-                t.add(f'{source}/{n}', f'{name}/{n}')
-        same = 0
-        with open(target + '.new', 'rb') as f, zstandard.ZstdDecompressor().stream_reader(f) as z, tarfile.open(fileobj=io.BufferedReader(z, 1 << 20), mode='r|') as t:
-            for m in t:
-                same += hashlib.file_digest(t.extractfile(m), 'sha256').hexdigest() == sha(f'{source}/{m.name.split("/", 1)[1]}')
-        if same != len(names):
-            raise SystemExit(f'{name}: {same} of {len(names)} files came back the same')
-        os.replace(target + '.new', target)
-        known[name] = dict(source=source, files=len(names), bytes=os.path.getsize(target))
-        write(note, json.dumps(known, indent=1).encode())
-        print(f'{name}: {len(names)} files, {os.path.getsize(target) / 1e6:.0f} MB, read back and the same', flush=True)
-    for name, place in APP_FILES.items():
-        put(place if ':' in place else f'{port}/{place}', f'{kept}/tools/recipes/app/{name}')
 
 
 def finished(port, home, tools, kept):
@@ -494,7 +455,7 @@ def take_tools(tools, built):
             data = f.read()
         if (found := whose(data)):
             raise SystemExit(f'{name} has "{found}" in it: build_tools.py')
-        write(f'{tools}/{folder}/{name}', data)
+        put_data(f'{tools}/{folder}/{name}', data)
 
 
 def pack(home):
@@ -516,29 +477,37 @@ def pack(home):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('what', choices=('recipe', 'finished', 'tools', 'clean', 'look', 'zip', 'app'))
-    p.add_argument('--to', default='H:/BareMetal VI rebuild')
-    p.add_argument('--port', default='D:/port')
-    p.add_argument('--kept', default='H:/port/rebuild-kept', help='what the program does not need: the notes of this tool, recipes, older things')
-    p.add_argument('--game', default=os.path.expanduser('~/Downloads/Grand Theft Auto VI/GTA-VI'), help='the game the present set was made from; only read')
+    p.add_argument('what', choices=('program', 'tools', 'sums', 'clean', 'look', 'zip', 'recipe', 'finished'))
+    place = lambda flag, name, text: p.add_argument(flag, default=os.environ.get(name), help=f'{text} ({name})')
+    place('--to', 'REBUILD_FOLDER', 'the folder "BareMetal VI rebuild"')
+    place('--port', 'REBUILD_WORKSHOP', 'the workshop: lists and logs of the work on the present set')
+    place('--kept', 'REBUILD_KEPT', 'what the program does not need: the notes of this tool, older things')
+    place('--game', 'REBUILD_GAME', 'the game the present set was made from; only read')
+    p.add_argument('--map-pack', help='the finished pack of the map, if it does not lie where the workshop\'s list says')
+    p.add_argument('--backup', help='a folder with a finished set (set.json), which knows the sum of the map in the order of the phone')
     p.add_argument('--built', help='folder with the programs of build_tools.py')
     p.add_argument('--all', action='store_true')
     a = p.parse_args()
+    needed = {'tools': ('built',), 'clean': ('kept',), 'recipe': ('port', 'kept', 'game', 'map_pack'), 'finished': ('port', 'kept')}
+    for name in ('to', *needed.get(a.what, ())):
+        if not getattr(a, name):
+            p.error(f'--{name.replace("_", "-")} is missing')
     tools = f'{a.to}/tools'
-    if a.what == 'recipe':
+    if a.what == 'program':
+        program(a.to)
+    elif a.what == 'recipe':
         os.makedirs(f'{tools}/markers', exist_ok=True)
         os.makedirs(f'{a.kept}/tools', exist_ok=True)
-        program(a.port, a.to, tools)
-        recipe(a.port, tools, a.game, a.kept)
-        map_order(a.port, tools)
+        program(a.to)
+        recipe(a.port, tools, a.game, a.kept, a.map_pack)
+        map_order(a.port, tools, a.backup)
         clips(a.port, tools)
         files(tools)
-    elif a.what == 'app':
-        app_inputs(a.port, a.kept)
     elif a.what == 'finished':
         finished(a.port, a.to, tools, a.kept)
     elif a.what == 'tools':
-        take_tools(tools, a.built or p.error('--built is missing'))
+        take_tools(tools, a.built)
+    elif a.what == 'sums':
         files(tools)
     elif a.what == 'clean':
         clean(a.to, a.kept)

@@ -52,8 +52,7 @@ def value(name):
 def play():
     a = sys.argv[1:]
     if os.environ.get('STAND_IN_BREAK') == ME:
-        if ME in ('arm_program.py', 'app_package.py'):
-            print('PROBLEM The stand-in was told to fail.')
+        print('PROBLEM The stand-in was told to fail.' if ME == 'app_package.py' else 'one line\n\nThis does not work yet:\nThe stand-in was told\nto fail.')
         sys.exit(3)
     if ME in ('phonepack2.py', 'phonepack2_map_go_on.py'):
         slowly(a[2], b'small' + held(a[1])[:1000])
@@ -65,17 +64,17 @@ def play():
     elif ME == 'arm_program.py':
         out = value('--out')
         for n in range(20):
-            unit = f'{out}/units/{n}.o'
+            unit = f'{out}/ARM program work/{n}.o'
             if not os.path.exists(unit):
                 time.sleep(float(os.environ.get('STAND_IN_SECONDS', '0')) / 20)
                 put(unit)
                 print('unit', n, 'made', flush=True)
-            print(f'PROGRESS {5 * n + 5} Part {n + 1} of 20', flush=True)
-        put(f'{out}/Frameworks/libgame_scarlett_master.dylib', LIBRARY)
+            print(f'PROGRESS {5 * n + 5}.0 {19 - n if n % 2 else -1} Part {n + 1} of 20', flush=True)
+        put(f'{out}/ARM program/libgame_scarlett_master.dylib', LIBRARY)
     elif ME == 'app_package.py':
         print('PROGRESS 10 Putting the parts together', flush=True)
         time.sleep(float(os.environ.get('STAND_IN_SECONDS', '0')))
-        app(value('--out'), held(value('--program') + '/Frameworks/libgame_scarlett_master.dylib'))
+        app(value('--out'), held(value('--program') + '/libgame_scarlett_master.dylib'))
 
 
 def app(path, library=LIBRARY, **more):

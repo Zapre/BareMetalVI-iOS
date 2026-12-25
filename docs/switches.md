@@ -632,7 +632,7 @@ Set `BAREMETAL_AMBIENT=0` to turn it off.
 
 ## Values
 
-`1` (the default) puts warm ambient light under the probe resolve output, which is kept where it is brighter (outdoors: [BAREMETAL_AMBIENT_KEEP](BAREMETAL_AMBIENT_KEEP.md)). It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
+`1` (the default) puts warm ambient light under the probe resolve output, which is kept where it is brighter (outdoors: [BAREMETAL_AMBIENT_KEEP](switches/BAREMETAL_AMBIENT_KEEP.md)). It can follow the sky and uses depth to shade creases. It also bounds reflections. `estimate` derives light from the radiance cache and bounds atmospheric scattering. Set the mode before launch. Unset or `0` disables it.
 
 The host recognizes named shader containers. Supply the matching switches below for containers with stripped names. Check the log for `native ambient pass encoded` and the expected stages. The stand-in needs no shader-cache rebuild.
 
@@ -692,7 +692,7 @@ Limit atmospheric scattering in estimate mode.
 
 A finite multiple of ambient light at least zero. Zero disables the atmospheric pass. This changes estimate mode only.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -708,9 +708,9 @@ Unset. Match the scattering program by name.
 
 ## Values
 
-The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](BAREMETAL_AMBIENT_PASS.md).
+The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](switches/BAREMETAL_AMBIENT_PASS.md).
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -728,7 +728,7 @@ Give estimate mode light when few bright surfaces are visible.
 
 A finite fraction of ambient light at least zero. This changes estimate mode only.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -781,7 +781,7 @@ Limit the luminance of the existing indirect light that keep mode preserves.
 
 A finite multiple of ambient light at least zero. Zero leaves the existing light uncapped.
 
-By day `16` is 14 in the units of the title's light. In the pictures at 14:00 of [BAREMETAL_AMBIENT_KEEP](BAREMETAL_AMBIENT_KEEP.md) it touches at most 3 % of the surfaces, `8` 41 to 82 % of them.
+By day `16` is 14 in the units of the title's light. In the pictures at 14:00 of [BAREMETAL_AMBIENT_KEEP](switches/BAREMETAL_AMBIENT_KEEP.md) it touches at most 3 % of the surfaces, `8` 41 to 82 % of them.
 
 ## Origin
 
@@ -799,7 +799,7 @@ Set the intensity of the ambient light.
 
 A finite number at least zero. Used when the sky is unavailable or sky following is disabled. In estimate mode it scales the constant floor.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -819,7 +819,7 @@ Unset. Match the resolve program by name and use its expected root table entry.
 
 The default console pipeline path can construct containers with no program name. For the tested profile use `546300fd7f197dfe:5.22`. The hash can change with the pipeline profile. The output must expose a packed light texture. The depth input uses the resolve program’s expected table entry when present.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -835,9 +835,9 @@ Unset. Match the radiance program by name.
 
 ## Values
 
-The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](BAREMETAL_AMBIENT_PASS.md).
+The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](switches/BAREMETAL_AMBIENT_PASS.md).
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -855,7 +855,7 @@ Bound the intensity of the reflection history.
 
 A finite multiple of ambient light at least zero. Zero disables both reflection bounds.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -873,7 +873,7 @@ Give surfaces a minimum reflection when the ray-tracing structure builder is off
 
 A finite multiple of ambient light at least zero. The host caps it at `BAREMETAL_AMBIENT_REFLECT`.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -893,7 +893,7 @@ A finite number of at least zero. The bound of `BAREMETAL_AMBIENT_REFLECT` grows
 
 ## Measurement
 
-As in [BAREMETAL_AMBIENT_KEEP](BAREMETAL_AMBIENT_KEEP.md), the mean over all surfaces: in the six pictures outdoors at 14:00 the title's reflections are 6.5 to 12.0, with `0` 0.41 to 0.43, with `4` 6.5 to 11.7. In the two rooms they are 0.17 and 0.18 with `0`, 0.22 and 0.20 with `4`.
+As in [BAREMETAL_AMBIENT_KEEP](switches/BAREMETAL_AMBIENT_KEEP.md), the mean over all surfaces: in the six pictures outdoors at 14:00 the title's reflections are 6.5 to 12.0, with `0` 0.41 to 0.43, with `4` 6.5 to 11.7. In the two rooms they are 0.17 and 0.18 with `0`, 0.22 and 0.20 with `4`.
 
 ## Origin
 
@@ -909,9 +909,9 @@ Unset. Match the reflection program by name.
 
 ## Values
 
-The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](BAREMETAL_AMBIENT_PASS.md).
+The same full hash and table syntax as [BAREMETAL_AMBIENT_PASS](switches/BAREMETAL_AMBIENT_PASS.md).
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -931,7 +931,7 @@ Use the depth image to reduce ambient light near corners and creases.
 
 The near plane and field of view are approximations. Missing depth, an unsupported format or a size mismatch disables depth shading.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -951,7 +951,7 @@ Follow light sampled from the sky reflection image.
 
 The host uses the fixed level until it sees the sky image.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -971,7 +971,7 @@ The full 16-digit dispatched pixel shader hash.
 
 The first color attachment must be a two-dimensional RGBA16Float texture or a two-dimensional array of that format.
 
-See [BAREMETAL_AMBIENT](BAREMETAL_AMBIENT.md) for the measurement.
+See [BAREMETAL_AMBIENT](switches/BAREMETAL_AMBIENT.md) for the measurement.
 
 ## Origin
 
@@ -1058,15 +1058,15 @@ Which work that is, its pipeline's history says, not a list of programs: a dispa
 pipeline has not run in every picture lately (256 in a row, with one missed in 64 allowed). A new pipeline counts as such, and one that composes pictures of the textures of a table's
 records always does: at a few pictures a second there are pages of the ground to paint in every picture.
 The textures are those of its tables and those the scan before a submission follows, with the records of large tables
-([`BAREMETAL_TEXTURE_RECORDS`](BAREMETAL_TEXTURE_RECORDS.md)) and the chains of a person's program
-([`BAREMETAL_TEXTURE_WORDS`](BAREMETAL_TEXTURE_WORDS.md)).
+([`BAREMETAL_TEXTURE_RECORDS`](switches/BAREMETAL_TEXTURE_RECORDS.md)) and the chains of a person's program
+([`BAREMETAL_TEXTURE_WORDS`](switches/BAREMETAL_TEXTURE_WORDS.md)).
 
 Up to 128 of them a submission nobody heard a write of are compared with their memory, since the title's own stores are heard
 by nobody: whole up to 16 KiB, by samples above. What such a dispatch writes over a texture through a view of a buffer is
 heard of once it has run. Nothing waits for the GPU or for an event. One picture has at most 128 MiB read out of turn.
 
 Other levels of a picture that work in flight still reads wait for that work all the same, a picture or so
-([`BAREMETAL_TEXTURE_SWAP_WAIT`](../switches.md)): they are in another host texture, and where the entry shows it already
+([`BAREMETAL_TEXTURE_SWAP_WAIT`](switches.md)): they are in another host texture, and where the entry shows it already
 that work finds nothing, so that a wall flashes black or a page is painted black for good. New contents do not wait: they
 go into the copy that is shown.
 
@@ -1076,7 +1076,7 @@ On. It needs `BAREMETAL_TEXTURE_MARKS=1` to hear of writes, and does the rest wi
 
 ## Values
 
-`0`: only the tile copies of [`BAREMETAL_TILE_COPIES`](../switches.md), whose programs are listed, find their textures so.
+`0`: only the tile copies of [`BAREMETAL_TILE_COPIES`](switches.md), whose programs are listed, find their textures so.
 
 ## Measured effect
 
@@ -1291,7 +1291,7 @@ of the city wants 2,109 to 2,317 MiB. At a full budget the title drops textures 
 ## Default
 
 Off: the budget stays what it was at the start, or what `tex_budget` of
-[`BAREMETAL_TITLE_VALUES`](BAREMETAL_TITLE_VALUES.md) and its file ask for.
+[`BAREMETAL_TITLE_VALUES`](switches/BAREMETAL_TITLE_VALUES.md) and its file ask for.
 
 ## Values
 
@@ -1444,7 +1444,7 @@ that changes as the camera makes the title compose others.
 
 ## Default
 
-On, with [`BAREMETAL_TEXTURE_WORDS`](BAREMETAL_TEXTURE_WORDS.md), whose `0` turns this off too. The analysis of the
+On, with [`BAREMETAL_TEXTURE_WORDS`](switches/BAREMETAL_TEXTURE_WORDS.md), whose `0` turns this off too. The analysis of the
 programs runs either way.
 
 ## Values
@@ -1467,7 +1467,7 @@ layered materials) pick from the table of 65,535 records and get nothing; 4,328 
 a table of 107 records with three textures each takes 4 to 5 microseconds a submission where the heap's records are read
 with plain loads (`BAREMETAL_RECORD_LOADS`), and a further draw of it 0.2; with the textures named, 0.01 to 0.03 ms a submission
 on average and up to 0.2 ms in one of eight. All layers of the table stay in memory with their fine
-levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](BAREMETAL_TRACE_GROUND.md) says how much that is.
+levels while the ground is drawn: `host_mib` of [`BAREMETAL_TRACE_GROUND`](switches/BAREMETAL_TRACE_GROUND.md) says how much that is.
 
 ## Added by
 
@@ -1500,7 +1500,7 @@ material are named every 8 submissions, not at each draw. The helper thread of
 None on a phone yet. In the 566 pixel programs a phone's log named, 2,258 sampled indices were followed before; this follows
 1,602 more in 179 programs (chains of the people's programs, of layered materials and of cars). 5,005 samples in 357 programs
 are still not followed; those looked at pick a record by a number from a list of the picture's tiles with a stride that is
-itself read, of which [`BAREMETAL_TEXTURE_RECORDS`](BAREMETAL_TEXTURE_RECORDS.md) follows a part. On the PC a draw with such a chain takes 0.6 microseconds more in the scan.
+itself read, of which [`BAREMETAL_TEXTURE_RECORDS`](switches/BAREMETAL_TEXTURE_RECORDS.md) follows a part. On the PC a draw with such a chain takes 0.6 microseconds more in the scan.
 
 ## Added by
 
@@ -1524,7 +1524,7 @@ Items, parted by commas (or spaces, semicolons, line ends):
 - `@<hex offset>:<f32|i32|u32|u64|u8>=<number>`: any other place of the image's writable data, by its offset from
   the image base. An offset and type of the table is that name, with its limits.
 - `<name>=title` (or `@...=title`): the title's own value stays. In the
-  [file](BAREMETAL_TITLE_VALUES_FILE.md) this undoes an item of the switch.
+  [file](switches/BAREMETAL_TITLE_VALUES_FILE.md) this undoes an item of the switch.
 - `off` (or `0` alone): the whole feature is off, the file too.
 
 Numbers are decimal, whole ones also hex (`0xF1`), `f32` also as `1e9`. Of two items for one place the later
@@ -1565,7 +1565,7 @@ The title's numbers are those read on an iPhone, as a Series S; the log gives th
 | `traffic`, `parked` | 1 | Factors on driving and on parked cars |
 | `tex_distance` | 1 | Factor on the distance up to which a texture level is wanted |
 | `stream_dist_a`, `stream_dist_b` | 2 | How much farther away than it is an object counts when it is to be loaded: `4` loads less |
-| `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](../switches.md) made of its 3,977 MiB. With [`BAREMETAL_STREAM_GROW`](BAREMETAL_STREAM_GROW.md) the larger of the two counts, and `tex_budget=title` ends the growth |
+| `tex_budget` | 2147483648 | Bytes of streamed textures and models the title may hold, 1879048192 (1,792 MiB) to 4170186752 (3,977 MiB). Only raises it: `0x90000000` (2,304 MiB) costs up to 256 MiB of memory, and is meant to end the search for room that keeps the streaming thread awake while the budget is full (not proven yet). The title's number here is what [`BAREMETAL_STREAM_BUDGET_MIB`](switches.md) made of its 3,977 MiB. With [`BAREMETAL_STREAM_GROW`](switches/BAREMETAL_STREAM_GROW.md) the larger of the two counts, and `tex_budget=title` ends the growth |
 | `meters` | 16 | Channels each loudness meter of the sound mixer measures: `0` leaves its filters out. The sound itself does not pass through them; what reads the loudness (the automatic volume) sees the last one |
 | `voices` | 235 | Sounds that are mixed at once, the loudest first; the others run on unheard. Not below some 100: with `32` nearly everything between two lines of speech is gone (see [Measured](#measured)) |
 | `voice_budget` | 1500 | What they may cost together |
@@ -1680,7 +1680,7 @@ asks the kernel for each address and has not been timed on a phone, where the ti
 
 ### BAREMETAL_TITLE_VALUES_FILE
 
-A text file with more items for [`BAREMETAL_TITLE_VALUES`](BAREMETAL_TITLE_VALUES.md), read again in play when it
+A text file with more items for [`BAREMETAL_TITLE_VALUES`](switches/BAREMETAL_TITLE_VALUES.md), read again in play when it
 changes. The numbers can be tuned while the title runs, without a new launch or install.
 
 ## Default
@@ -1745,7 +1745,7 @@ compute programs read is not looked at. The lines:
 - `black: reason=... entry=... from=... key=... address=... 128x128 format=... dropped=... uploads=... covered=...
   last_right=<picture> program="mesh <hash> pixel <hash>" surface=... name=... since picture ...` once a texture was
   drawn wrong over 3 pictures. `from` is `Table(slot, offset)`, `Index(offset in the material)` or `Word` (further away:
-  [`BAREMETAL_TEXTURE_WORDS`](BAREMETAL_TEXTURE_WORDS.md)), with `Mesh` before it for the mesh stage.
+  [`BAREMETAL_TEXTURE_WORDS`](switches/BAREMETAL_TEXTURE_WORDS.md)), with `Mesh` before it for the mesh stage.
 - `black: read by a composing draw: reason=...` at once: what it composed keeps the fault.
 - `black: ended reason=... after ... pictures (from..to, ... s): <what ended it>; ...`.
 - every 10 s a count: textures and pictures by reason, the material draws and textures looked at, samples whose index nobody
@@ -1771,8 +1771,8 @@ the host), of each the largest textures first. The app writes
 ## Read with
 
 - `BAREMETAL_TRACE_CLOTH` for the colour rows of a garment.
-- The switches that repair two of the ways: [`BAREMETAL_TEXTURE_WORDS`](BAREMETAL_TEXTURE_WORDS.md) and
-  [`BAREMETAL_EMPTIED_TABLES`](BAREMETAL_EMPTIED_TABLES.md).
+- The switches that repair two of the ways: [`BAREMETAL_TEXTURE_WORDS`](switches/BAREMETAL_TEXTURE_WORDS.md) and
+  [`BAREMETAL_EMPTIED_TABLES`](switches/BAREMETAL_EMPTIED_TABLES.md).
 
 ## Measured effect
 
@@ -1910,7 +1910,7 @@ Off: the lists that ran are not kept for it, and nothing is read or written.
 
 ## Values
 
-`1` turns it on. It works with [`BAREMETAL_TEXTURE_RECORDS`](BAREMETAL_TEXTURE_RECORDS.md) on or `0`: with `0` nothing
+`1` turns it on. It works with [`BAREMETAL_TEXTURE_RECORDS`](switches/BAREMETAL_TEXTURE_RECORDS.md) on or `0`: with `0` nothing
 is repaired, and what it names is in the pages. It sees nothing with `BAREMETAL_TEXTURE_WORDS=0`.
 
 The lines:
@@ -2048,7 +2048,7 @@ Off: no thread is made, no clock is read, and no line changes.
   that level. At most 12 such lines a minute; the next one says how many were left out.
 - `title values: distance factors the title draws with: levels ... and for all ...; in its data (ours where held):
   levels ... and for all ...; story bit ...` when the title's working distance factors, what stands in its data (the
-  items `lod0` to `lod6` and `lod_scale` of [`BAREMETAL_TITLE_VALUES`](BAREMETAL_TITLE_VALUES.md)) or its story bit
+  items `lod0` to `lod6` and `lod_scale` of [`BAREMETAL_TITLE_VALUES`](switches/BAREMETAL_TITLE_VALUES.md)) or its story bit
   change and have settled. At most 6 a minute.
 - `loading: the title's streaming thread had ... ms of a processor in ... ms; the title refused a hand-out for its
   streaming budget at ... of ... looks` every 5 s. The streaming thread never sleeps while the budget is full, so its
@@ -2180,7 +2180,7 @@ Nobody can tell whose the memory is, only how long it stays. All of it counts, a
   ceiling anyway.
 
 While none of it counts, and for 5 s after, nothing that was made smaller comes back, and the budget of
-[`BAREMETAL_STREAM_GROW`](BAREMETAL_STREAM_GROW.md) goes neither up nor down. One case is left out: a warning of the
+[`BAREMETAL_STREAM_GROW`](switches/BAREMETAL_STREAM_GROW.md) goes neither up nor down. One case is left out: a warning of the
 system while the app itself has less than 1,536 MiB below its own limit takes back what nobody uses, as ever.
 
 After a memory warning of the system shown textures give what is short and no more, the longest unnamed first, after what
