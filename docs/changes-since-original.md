@@ -9,10 +9,10 @@ Counted on 25 December 2026 with git, by lines, without the third-party decoders
 | | Lines |
 | --- | --- |
 | The original's tree at `36930a809` | 364,721 |
-| of these still here, unchanged | @KEPT@ |
-| added or changed for this fork | @ADDED@ |
-| **the original's share of today's tree** | **about @A@ %** |
-| **the fork's share** | **about @B@ %** |
+| of these still here, unchanged | 357,010 |
+| added or changed for this fork | 244,362 |
+| **the original's share of today's tree** | **about 59 %** |
+| **the fork's share** | **about 41 %** |
 
 ```bash
 git diff --shortstat 36930a809 HEAD -- . ':(exclude)crates/baremetal-zstd/zstd' ':(exclude)crates/baremetal-inflate/libdeflate'

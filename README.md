@@ -76,7 +76,7 @@ Walking gave 4.4 to 6.4. With the full look the same day it was 2.8, and prepari
 
 This repository goes on from BareMetalVI's `main` of 4 December 2026 (commit `36930a809`), with its whole history. The recompiler, the reimplemented system calls, the Direct3D 12 host, the shader translator and the Mac app are the work of its maintainer and contributors. We could not have begun without them.
 
-By lines, counted on 25 December 2026 and without third-party code: about 60 % of what is here comes from the original, about 40 % was added for the iPhone, in 1,022 commits from 10 to 25 December. [docs/changes-since-original.md](docs/changes-since-original.md) goes through it by area and says how it was counted. Much of the port was written with coding agents.
+By lines, counted on 25 December 2026 and without third-party code: about 59 % of what is here comes from the original, about 41 % was added for the iPhone, in 1,022 commits from 10 to 25 December. [docs/changes-since-original.md](docs/changes-since-original.md) goes through it by area and says how it was counted. Much of the port was written with coding agents.
 
 The people of the original project have nothing to do with this fork and are not responsible for it. Please do not send them questions or reports about the iPhone.
 
