@@ -1,3 +1,7 @@
+> **This is the `builder` branch.** It holds the source of the iPhone version and, in addition, the program that makes it
+> from your own copy of the game: select the game's folder, recompile its program for ARM, make the game files, make the
+> app. Start here: **[tools/rebuild/README.md](tools/rebuild/README.md)**. The app alone is on the branch `main`.
+
 <h1 align="center">BareMetalVI</h1>
 
 <p align="center">
