@@ -16,7 +16,7 @@
                                                               (--as-room-comes: begin though the whole set does not fit)
   python -B swap.py delete <plan folder> <archive> --what aside|versions|active --yes-delete <archive>
                                                               the only command that deletes, one archive at a time
-Everything that touches the phone needs C:/port/pmd3/venv/Scripts/python.exe; `--stand-in <folder>` plays the phone.
+Everything that touches the phone needs a Python with pymobiledevice3 (tools/ios/usb/README.md); `--stand-in <folder>` plays the phone.
 
 Two sides of every archive, `old` and `new`, each a set of files `<archive>.gpk<suffix>` with an exact copy on this PC.
 A side is written as `<archive>.gpk.pending-<id><suffix>` and set aside as `<archive>.gpk<suffix>.prior-<id>`; the ids
@@ -34,8 +34,8 @@ from contextlib import aclosing
 from pathlib import Path
 
 PREFIX = '/Documents/bootpack/'; DATA = '/Documents/baremetal/data'; LOG = '/Documents/logs/baremetal.log'
-STORE = Path('D:/port/ios/transfer/phone-files')            # the receipts all phone tools start from
-LIVE = Path('D:/port/ios/tools-phone')                      # the proven USB connection
+STORE = Path(os.environ.get('PHONE_RECEIPTS', Path.home() / 'BareMetalVI-iOS-work' / 'phone-files'))   # the receipts all phone tools start from
+LIVE = Path(__file__).resolve().parents[1] / 'ios' / 'usb'                      # the proven USB connection
 FORMAT, PART = 'gpk-swap-plan-v1', 1 << 30                  # a file is compared in parts, so that a wrong byte costs one part
 STEP, READ, PATIENCE = 1 << 20, 4 << 20, 60                 # bytes per write and per read, seconds for one of them
 SHUT, OFFLINE = PREFIX + 'archives-are-being-replaced.gpk.done', '/Documents/offline'      # see above; the second: the app's marker for offline mode, not needed by a build made for it
@@ -175,14 +175,14 @@ def table(steps, say):
 
 # ------------------------------------------------------------------------------------------------------------ the phone
 def usb():
-    """The phone behind the cable: connect() and documents() as proven by the live tools; the rest from lockdown."""
-    sys.path[:0] = [str(LIVE), 'C:/Users/zapre/Documents/ChatGPT/port-pc/usb-run']
-    from phone_trial import Direct, BUNDLE
+    """The phone behind the cable: connect() and documents() of tools/ios/usb; the rest from lockdown."""
+    sys.path.insert(0, str(LIVE))
+    from phone import Phone, BUNDLE
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
     from pymobiledevice3.services.os_trace import OsTraceService
 
-    class Usb(Direct):
+    class Usb(Phone):
         async def about(self):
             """(free bytes, build of the app, locked?, is the game running?)"""
             async with await create_using_usbmux(serial=self.serial, connection_type='USB', autopair=False) as ld:
