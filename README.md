@@ -59,7 +59,7 @@ Walking gave 4.4 to 6.4. With the full look the same day it was 2.8, and prepari
 - The Windows and console calls of the original, taken to iOS, with the phone's own files, threads, sound and controllers.
 - The console's Direct3D 12 commands on Metal, inside the memory an iPhone app gets.
 - The console's graphics programs, translated and converted **on the PC**, because Apple's converter does not exist for iOS.
-- The whole game as packs the phone reads, 121.9 GB in place of 209, with films by the phone's video hardware.
+- The whole game as packs the phone reads, 121.9 GB in place of 224, with films by the phone's video hardware.
 - Tools that build, check, repair and measure all this from Windows. No Mac and no Apple SDK take part.
 
 ### What is broken
@@ -101,7 +101,7 @@ You need:
 | What | Why |
 | --- | --- |
 | Your own copy of the game, the console version | Everything is made from it. Nothing of it is here |
-| A Windows PC with room for the game about twice over | Lifting, converting and packing happen there. Our copy of the game is 209 GB (measured 9 December 2026) |
+| A Windows PC with room for the game about twice over | Lifting, converting and packing happen there. Our copy of the game is 224 GB (measured 25 December 2026) |
 | An iPhone 17 Pro Max with iOS 26 or newer and about 130 GB of empty room | The only model that was tried |
 | A way to sign an app that grants "increased memory limit" and "extended virtual addressing" | Without the first the app gets too little memory, without the second too little address space |
 | Apple's Metal Shader Converter for Windows, from Apple | You install it yourself; its files may not be here |

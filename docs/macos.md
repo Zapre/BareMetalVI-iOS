@@ -5,7 +5,7 @@
 
 This file tracks the work to run baremetal on Apple Silicon Macs. No game files are used or needed for any step that is marked as done.
 
-Route A records findings from the retired Wine route. For native macOS setup and launch instructions, see the [README](../README.md#get-it-running). The Windows test runner is [test-wine.sh](../tools/macos/test-wine.sh).
+Route A records findings from the retired Wine route. For native macOS setup and launch instructions, see the [README](../README.md#get-it-running). The Windows test runner, `tools/macos/test-wine.sh`, was removed with that route; the commands below are kept as a record.
 
 ## Launcher settings
 

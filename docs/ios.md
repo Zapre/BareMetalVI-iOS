@@ -201,5 +201,5 @@ For somebody who clones this and has the game, these are the gaps we know of:
 3. **The small set of packs.** `pack.py` makes a lossless set, larger than ours, and its size for the whole game is not known. The packer that leaves out large texture levels and the program that finds them are not here, because they rest on tables read from the game.
 4. **The compile profile** of the test app. Without it the app's own code is a little slower; by how much was not measured for this package.
 5. **The live tool** that changed the title's own numbers in a running game. It fits one build of the game and one of the app, and it could not be tested without a phone.
-6. **GitHub's runners.** The workflow in `.github` was written for them and its steps ran on our PC, but it has never run there.
+6. **GitHub's runners.** The workflow in `.github` ran there for `main` on 25 December 2026 and passed. It does not build a package.
 7. **Other phones**, other versions of iOS and other signing services.

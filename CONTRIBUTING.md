@@ -88,9 +88,9 @@ Also run the tests of the crates you changed. `.cargo/config.toml` runs them one
 | Tests without the game | the Rust tests that need no game and no graphics device |
 | iPhone check | the whole workspace compiled for the phone, not linked |
 
-Its steps ran on our own PC. On GitHub the workflow has never run, so its first run there may need a repair.
+Its steps ran on our own PC, and on GitHub for `main` on 25 December 2026.
 
-It does not cover the graphics tests, the lift, a whole package, or anything that needs the game or a phone. `labeler.yml` puts area labels on pull requests; create the labels named in `.github/labeler.yml` once.
+It does not cover the graphics tests, the lift, a whole package, or anything that needs the game or a phone. `labeler.yml` puts area labels on pull requests from branches of this repository, not on those from forks; create the labels named in `.github/labeler.yml` once.
 
 `tools/ci/unformatted.txt` lists the files that never saw rustfmt. The list may only get shorter; `python tools/ci/format_check.py --shrink` does that.
 
