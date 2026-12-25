@@ -1,63 +1,44 @@
 ## What this changes
 
-<!-- One issue per pull request, against `main`, at most 400 changed non-test lines. -->
+<!-- One topic per pull request, against `main`. Write `Refs #<issue>` if there is one. -->
 
-Refs #<issue>
+## What shows that it works
 
-## Evidence
+<!-- Keep what applies and delete the rest. No pictures of the game, no game files, no dumps. See CONTRIBUTING.md, "What counts as proof". -->
 
-<!-- Without evidence the pull request stays a draft. Keep the one that applies and delete the rest.
-     Pictures stay on your machine: no screenshots, no game files, no dumps. See CONTRIBUTING.md, "Evidence". -->
+- **Tests:** the test that fails without the change:
+- **On the phone:** model, iOS version, build number, place, how long, what was seen:
+- **Speed, power or memory:** runs in turns (base, change, base) at the same place:
 
-- **Picture change:** `BENCH_PROFILES=<dir> tools/macos/bench.sh <scene> <game folder>` on the scene `<name>`, 3 runs before and 3 after. Until the M0 picture score exists, paste the bench rows and say in words what changed in the picture:
+  | | Base | Change | Base again |
+  | --- | --- | --- | --- |
+  | Real pictures a second | | | |
 
-  | | Before | After |
-  | --- | --- | --- |
-  | Bench rows, run 1 / 2 / 3 | | |
+- **Not tried on a phone:** say so here. That is fine, but it must be said.
 
-- **Speed change:** median fps of 3 runs before and after, and the run-to-run spread from docs/status.md:
-
-  | | Before | After |
-  | --- | --- | --- |
-  | Median fps | | |
-
-- **Stability change:** runs and minutes without the failure signature, against the baseline rate:
-- **Translator change:** fill the "Shader corpus sweep" section below:
-- **Bug found by reading code:** the unit test that fails without the fix:
-- **Exempt:** tests-only or docs-only (say which):
-
-## Commands run and the tail of each output
-
-<!-- Paste the command and the last lines of its output. At least the checks in CONTRIBUTING.md. -->
+## Commands run and the last lines of their output
 
 ```
-$ cargo test --workspace --locked --no-run
-...
-$ tools/macos/clippy-macos.sh
-...
 $ cargo xtask policy
+...
+$ bash tools/ci/rust-tests.sh
+...
+$ python tools/ios/ios_env.py cargo check --workspace --target aarch64-apple-ios -j 3
 ...
 ```
 
 ## Shader corpus sweep
 
-<!-- Only if the PR changes non-test code under `crates/baremetal-shader/`; CI fails such a PR without this section and a number after `Regressions:`, which must be 0. Otherwise delete the section.
-     The sweep runs on a team Mac before and after the change (AGENTS.md, "Checking a translator change on a shader corpus"). The corpus is game data: the corpus and sweep files stay out of the repo and the PR; quote counts, shader hashes and refusal messages, never a path to the corpus. -->
+<!-- Only if non-test code under `crates/baremetal-shader/` changes; otherwise delete this section. CI wants a number after
+     `Regressions:`, and it must be 0. Such a change also moves the folder of the phone's translations (docs/ios.md). -->
 
 - Shaders swept: <n>
-- Newly translated: <n>
 - Regressions: <n, must be 0>
 - Output changed (each one explained):
-- Refused for another reason:
-- `SHADER_OPT` used (0 before #3, the shipped 1024 after):
-
-## Switch
-
-<!-- A new `BAREMETAL_*` switch needs a row in the switch registry (crates/baremetal-core): kind, default, owner issue and, for a kill switch or experiment, the expiry date. See CONTRIBUTING.md, "Switches".
-     Write "none" if the change adds no switch. -->
 
 ## Checklist
 
-- [ ] No game files, game code, disassembly listings, dumps or SDK files are included
-- [ ] I read the diff myself (agent-written code included), and no review is left unanswered
-- [ ] Guesses about undocumented console behaviour are marked in the code with a comment that cites an issue number
+- [ ] No game files, game code, listings, dumps, packs, lifted libraries, `.ipa` or SDK files are included
+- [ ] No names, mail addresses, folder names of a PC, keys or signing files are included
+- [ ] A new `BAREMETAL_*` switch has its row in the register, and `docs/switches.md` was made again
+- [ ] I read the whole diff myself, also where a tool wrote it

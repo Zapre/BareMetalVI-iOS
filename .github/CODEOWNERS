@@ -1,16 +1,3 @@
-# Review requests by area. The last matching line wins.
-# Areas start with the maintainer; Olima34 and bulbulogludemir are added where they ask.
-
-*                                  @LakshanSivakumar
-
-/crates/baremetal-gpu/src/native/  @LakshanSivakumar @bulbulogludemir
-/crates/baremetal-shader/          @LakshanSivakumar
-/crates/baremetal-hle/             @LakshanSivakumar
-/crates/baremetal-loader/          @LakshanSivakumar
-/crates/baremetal-metal/           @LakshanSivakumar
-/tools/                            @LakshanSivakumar
-/tools/macos/                      @LakshanSivakumar @bulbulogludemir
-/xtask/                            @LakshanSivakumar
-/docs/                             @LakshanSivakumar
-
-/.github/                          @LakshanSivakumar
+# Who is asked to review, by area. No login stands here yet: whoever puts this repository on GitHub adds theirs, for
+# example with a line "*" and the login behind it. A name in a comment has no effect, and nobody of the original project
+# (BareMetalVI) is an owner of files here.

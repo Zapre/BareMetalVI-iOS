@@ -1,5 +1,34 @@
 # Area labels for pull requests, by the paths they change (actions/labeler v5+ format).
-# Used by .github/workflows/labeler.yml. Labels are only added, never removed.
+# Used by .github/workflows/labeler.yml. Labels are only added, never removed. GitHub makes no label by itself: create the
+# names below once, under Issues, Labels.
+
+ios-app:
+  - changed-files:
+      - any-glob-to-any-file:
+          - apps/baremetal-ios/**
+          - tools/ios/**
+
+lift:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-recomp/**
+          - crates/baremetal-rt/**
+          - tools/lift-win/**
+
+game-files:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-hle/src/modules/gpk*
+          - crates/baremetal-hle/src/modules/gpk/**
+          - crates/baremetal-hle/src/modules/films/**
+          - crates/baremetal-zstd/**
+          - crates/baremetal-inflate/**
+          - tools/gpk-pack/**
+          - tools/gpk-check/**
+          - tools/films/**
+          - tools/film-check/**
+          - tools/phone-swap/**
+          - tools/sound-pack/**
 
 shader:
   - changed-files:
@@ -51,12 +80,6 @@ audio:
 input:
   - changed-files:
       - any-glob-to-any-file: crates/baremetal-hle/src/modules/gameinput*
-
-rt:
-  - changed-files:
-      - any-glob-to-any-file:
-          - crates/baremetal-rt/**
-          - crates/baremetal-recomp/**
 
 tooling:
   - changed-files:

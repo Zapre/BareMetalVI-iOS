@@ -1,0 +1,99 @@
+name: CI
+
+# What can be checked without the game, without a Mac and without a phone. Windows, because this port is built on Windows
+# and that is where these steps were tried. The jobs read the repository and nothing else: no secret, no upload, no post.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The version pinned in rust-toolchain.toml.
+  TOOLCHAIN: "1.98.1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rules:
+    name: Policy, switches, format and scripts
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parent commit too, so that a pull request's files can be listed.
+          fetch-depth: 2
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+      - name: Toolchain
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rules
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Asset policy
+        run: cargo xtask policy
+      - name: Switch register
+        run: cargo xtask switches --check
+      - name: rustfmt, all but the listed files
+        run: python tools/ci/format_check.py
+      - name: The files under .github
+        run: python tools/ci/check_github.py
+      - name: Tests of the Python tools
+        run: bash tools/ci/python-tests.sh
+      - name: A change of the shader translator carries a sweep
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          bash tools/ci/check-sweep-section.sh --self-test
+          bash tools/ci/check-sweep-section.sh --diff HEAD^1..HEAD
+
+  tests:
+    name: Tests without the game
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Tests
+        run: bash tools/ci/rust-tests.sh
+
+  iphone:
+    name: iPhone check
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+      - name: Toolchain
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools --target aarch64-apple-ios
+          clang --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: iphone
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The runner's own LLVM (C:\Program Files\LLVM): enough to compile the C parts. A package needs LLVM 19.1.7.
+      - name: cargo check for the phone
+        run: python tools/ios/ios_env.py cargo check --workspace --target aarch64-apple-ios --locked
