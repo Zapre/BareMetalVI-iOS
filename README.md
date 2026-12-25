@@ -1,212 +1,165 @@
-<h1 align="center">BareMetalVI</h1>
+<h1 align="center">BareMetalVI for iPhone</h1>
 
 <p align="center">
-A console title running <b>natively</b> on Apple Silicon.<br>
-No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process, and its graphics go straight to Metal.
+A console title running <b>natively</b> on an iPhone, built on a Windows PC without a Mac.<br>
+A fork of BareMetalVI, the port to Apple Silicon Macs. The title's own code runs in the app's process, and its graphics go straight to Metal.
 </p>
 
 <p align="center">
-<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
-<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
-<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
+<kbd>iPhone 17 Pro Max</kbd> <kbd>iOS 26 or newer</kbd> <kbd>built on Windows</kbd> <kbd>GPL-3.0</kbd> <kbd>experimental: 3 to 5 pictures a second in town</kbd>
 </p>
 
 > [!IMPORTANT]
-> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
+> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy. There is no ready-made app to download either: an app holds code made from the game, so everybody builds their own and keeps it.
 
 ## Where we are
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
+The title starts on the phone, plays its films, shows its menus, loads a save and runs its open world. You can walk and drive, with sound and with a controller or the pad on the screen. It is not something to play yet: in town the phone makes about 3 to 5 real pictures a second, the sound is choppy, lamps drop out now and then, and the phone gets hot. All of this was seen on one phone, an iPhone 17 Pro Max with iOS 27.0.1. No other model was ever tried.
 
-Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
+This is the source of the **test app** (the debug build). It shows a plain start page with checks and a log, takes every setting from a file and writes down what it does. It is meant for people who want to work on the port.
 
-Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+Numbers, with date and place, are in [docs/status.md](docs/status.md). What comes next is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-### Progress
+### State
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 3 December 2026.
+Seen on that one phone up to 25 December 2026. The original gives percentages here; we have none we could measure, so there are words.
 
-| Area | Progress | | What is left |
-| --- | --- | --- | --- |
-| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
-| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
-| Input (keyboard, mouse and controllers) | `████████░░` | 85% | Controller prompts remain (#611); keyboard taps can get lost at very low frame rates |
-| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
-| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
-| Loading into the world | `███████░░░` | 70% | Minutes to the first world frame (#19); pipeline builds can starve the frame (#605) |
-| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
-| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
-| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `███░░░░░░░` | 30% | About 8.5 fps in the heaviest stretch of the world on an M5 Pro with the experimental CPU cuts in #98, up from about 7.5 fps. The CPU is still the limit: one host thread holds the title lock for about 110 ms of a 117 ms frame (#23). See [Speed](#speed-where-the-frame-goes) below |
-| Native arm64 (lifted title) | `██████░░░░` | 65% | The only way to run on a Mac: Rosetta support was removed (#196). Runs the prologue and the world, and was clearly faster than the old Rosetta host in our A/B runs (#681). Needs the title lifted with `tools/macos/lift-all.sh` first (`run-native.sh` does it on the first run); crashes and memory limits are still being hunted down (#196) |
-| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
-
-### Speed: where the frame goes
-
-Measured on an M5 Pro (48 GB, 20 GPU cores), native arm64, Series X, in the heaviest stretch of the opening world. These are our own queued runs on one Mac, not `bench.sh` numbers yet.
-
-| | Frame time | fps |
+| Area | State | What is left |
 | --- | --- | --- |
-| Before the latest CPU cuts | about 134 ms | about 7.5 |
-| With the experimental CPU cuts in #98 | about 117 ms | about 8.5 |
-| The GPU's own work per frame (the floor today) | 56 to 59 ms | about 17 |
+| Start, films, menus | works | The start needs one tap in the test app |
+| Loading a save into the world | works | A crash while loading was repaired on 25 December; the repaired app loaded in 3 of 3 starts |
+| The story from its beginning | not proved | Our runs begin with saves |
+| Picture outdoors | works with faults | Lamps drop out for one picture now and then, black flashes on quick turns; far things are coarse |
+| Picture in rooms | works with faults | Light is simpler than on the console |
+| Sound | works with faults | Choppy while walking and driving |
+| Controller, on-screen pad | works | The on-screen pad is Apple's own |
+| Frame rate | far too low | See below |
+| Heat and power | a limit of its own | iOS lowers the power the chip may draw as the phone warms up, and the frame rate follows |
+| Memory | works, closely | The app may use about 6.6 GB; everything is cut to fit |
+| Room on the phone | heavy | The packed game takes 121.9 GB, and it needs several GB more while it runs |
+| Other iPhones, iPads | never tried | A phone with 12 GB of memory is the least we expect to work |
 
-The GPU finishes its share of a frame in under 60 ms, so the GPU is not what holds the frame rate down. The CPU is: one host thread holds the title lock for about 110 ms of each 117 ms frame. Where that time goes:
+### Speed: where the picture goes
 
-| Part of the frame | Time | What we are doing about it |
-| --- | --- | --- |
-| Copying descriptors into Metal (remirror) | about 32 ms | Translate them on the GPU, reading title memory directly, since Apple Silicon shares memory between CPU and GPU like the console does (#46) |
-| Texture sync | about 27 ms | Cut the held-texture and list scans (#14, #83, #71) |
-| Encoding commands | about 12 ms | Metal 4 command paths (#37, #80, #84, #85, #87, #90, #93) |
-| Other submission prep (arguments, typed buffers) | about 10 ms | Per-table caches in #98 |
+Town, standing at the same crossing, picture 640x360 made larger for the screen, measured on 25 December 2026 with build 202612251054 (60 s each, one after the other):
 
-**Expected peak.** If all the CPU work came off the critical path, the frame would be bound by the GPU's 56 to 59 ms: about **17 fps** at Series X settings, before any GPU work is cut. Moving descriptor translation to the GPU (#46) is the largest single step toward that: about a quarter of the frame, aiming at roughly 11 to 12 fps on its own. These are estimates from the measured breakdown, not measurements.
+| Settings | Real pictures a second |
+| --- | --- |
+| Lowest look | 4.5 |
+| Lowest look, far things much simpler | 7.6 |
+| Lowest look again | 5.2 |
+| Less light work | 7.2 |
+| Lowest look again | 4.5 |
 
-**What landed or is in review this week:**
-
-- **CPU fast paths (#98, experimental switches, off by default):** a resource registry and a read-mostly view registry, a NEON scan of held textures, reused table pools, a faster deferred drain, and cached raw views. Together they took about 17 ms off the heavy frame.
-- **Cold compute pipeline compiles off the lock (#97, `BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1`):** a first-time compute pipeline compile used to freeze the title for up to 2.9 s. It now waits with the locks released: the longest lock hold dropped to 23 ms, and frames over one second went from 9 to 4 in a drive.
-- **Tried and dropped, with the numbers on their issues:** a range cache for buffer views (#47, no gain outdoors), reusing clean table blocks (#86, no hits), and a fast twin-copy path (slower by about 17 ms).
-- **In review from contributors:** Metal 4 compute and render paths (#80, #84, #85, #87, #90, #93), thinner view locks (#76, #82), faster hashing (#74, #79), a per-thread pipeline lookup copy (#81), pooled fences (#69), and texture sync by changed subresource (#71, #83).
-
-Trying 1440p upscaled to 4K on Series S settings ran at about 7.5 fps with the same GPU time, which confirms that the CPU, not the resolution, sets the frame rate today.
+Walking gave 4.4 to 6.4. With the full look the same day it was 2.8, and preparing one picture's work for the graphics chip took 337 ms (222 ms with the lowest look). That step is what we want to make cheaper first. Power sets the ceiling: over 14 minutes of play iOS lowered the chip's limit from 2.91 to 2.28 watts.
 
 ### What works
 
-- The title's x86-64 code is lifted ahead of time to arm64 and runs in our own process. There is no Windows layer and no Rosetta underneath.
-- About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
-- The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
-- The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
-- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
-- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- The lifted arm64 build is the only way to run on a Mac (Rosetta support was removed, #196). It runs the prologue and the world and was clearly faster than the old Rosetta host in our A/B runs (#681).
+- The title's x86-64 code is lifted to arm64 ahead of time, on a Windows PC, and signed as part of the app. iOS allows no code that is made on the phone.
+- The Windows and console calls of the original, taken to iOS, with the phone's own files, threads, sound and controllers.
+- The console's Direct3D 12 commands on Metal, inside the memory an iPhone app gets.
+- The console's graphics programs, translated and converted **on the PC**, because Apple's converter does not exist for iOS.
+- The whole game as packs the phone reads, 121.9 GB in place of 209, with films by the phone's video hardware.
+- Tools that build, check, repair and measure all this from Windows. No Mac and no Apple SDK take part.
 
 ### What is broken
 
-The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
+1. **Frame rate** in the world, above all in town.
+2. **Lamps** drop out for a picture now and then. The setting `BAREMETAL_KEPT_WORK=1`, which is the default of this source, makes them flicker much more: use the settings file of the test app, which has it at 0.
+3. **Sound** is choppy when you walk or drive.
+4. **Black flashes** when the view turns quickly.
+5. **Heat.** After some minutes the phone slows down.
+6. **Graphics programs that were never collected** are not drawn when the phone has no link to the PC.
+7. **Only one phone** was ever tried, and the story was not proved from its start.
 
-1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
-2. **Frame rate** in the world (#23).
-3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
-4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
-5. **Dropped work:** some world draws have no pipeline (#13).
-6. **Slow loading:** minutes to the first world frame (#19).
-7. **16 GB Macs** run out of GPU memory in the world (#8).
-8. **Input prompts:** the on-screen controls still show controller buttons (#611).
+## What is theirs and what is ours
+
+This repository goes on from BareMetalVI's `main` of 4 December 2026 (commit `36930a809`), with its whole history. The recompiler, the reimplemented system calls, the Direct3D 12 host, the shader translator and the Mac app are the work of its maintainer and contributors. We could not have begun without them.
+
+By lines, counted on 25 December 2026 and without third-party code: about 60 % of what is here comes from the original, about 40 % was added for the iPhone, in 1,022 commits from 10 to 25 December. [docs/changes-since-original.md](docs/changes-since-original.md) goes through it by area and says how it was counted. Much of the port was written with coding agents.
+
+The people of the original project have nothing to do with this fork and are not responsible for it. Please do not send them questions or reports about the iPhone.
 
 ## How it is built
 
 | Layer | What we do | Code |
 | --- | --- | --- |
-| Title code (x86-64) | Lifted ahead of time to arm64, then loaded and run in our own process | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader` |
-| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Title code (x86-64) | Lifted on the PC to C, compiled for arm64, signed inside the app | `crates/baremetal-recomp`, `crates/baremetal-rt`, `crates/baremetal-loader`, `tools/lift-win` |
+| System calls | Reimplemented in Rust for the Mac and the phone | `crates/baremetal-hle`, `crates/baremetal-platform` |
+| Game files | Packed on the PC, read in pieces on the phone | `crates/baremetal-hle/src/modules/gpk*`, `tools/gpk-pack`, `tools/gpk-check` |
 | Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
-| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
-| App, window, input | The `baremetal` binary | `apps/baremetal` |
+| Shaders (GFX10 machine code) | Translated to DXIL and converted to Metal, both on the PC | `crates/baremetal-shader`, two examples of `crates/baremetal-metal` |
+| App, screen, input, log | The iPhone app | `apps/baremetal-ios` |
+| Package and phone tools | Build, check, exchange, measure | `tools/ios`, `tools/phone-swap` |
 
-The project is BareMetalVI; in the code, the crates and binary are `baremetal*` and the switches `BAREMETAL_*`.
-
-The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+In the code the crates are `baremetal*` and the switches `BAREMETAL_*`, as in the original. A number like #196 in the code or in an older page is an issue of the original project. All pages are listed in [docs/README.md](docs/README.md); the design is in [docs/architecture.md](docs/architecture.md).
 
 ## Get it running
 
 You need:
 
-- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
-- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
-- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
-- your own copy of the title's console files.
+| What | Why |
+| --- | --- |
+| Your own copy of the game, the console version | Everything is made from it. Nothing of it is here |
+| A Windows PC with room for the game about twice over | Lifting, converting and packing happen there. Our copy of the game is 209 GB (measured 9 December 2026) |
+| An iPhone 17 Pro Max with iOS 26 or newer and about 130 GB of empty room | The only model that was tried |
+| A way to sign an app that grants "increased memory limit" and "extended virtual addressing" | Without the first the app gets too little memory, without the second too little address space |
+| Apple's Metal Shader Converter for Windows, from Apple | You install it yourself; its files may not be here |
+| Patience | Lifting takes about an hour, packing the game many hours |
 
-On Macs with less than 24 GB of unified memory, the launcher and runtime use Series S. Macs with 24 GB or more can use either profile.
-Automatic selects Series X on Macs with at least 32 GB of unified memory and at least 14 Apple GPU cores (Pro, Max or Ultra class).
-Automatic selects Series S on other Macs, including base chips and Macs whose GPU core count cannot be read.
-Testers can set `BAREMETAL_ALLOW_SERIES_X_LOW_MEMORY=1` to allow an explicit Series X request below 24 GB. See [#8](https://github.com/BareMetalVI/BareMetalVI/issues/8).
+The steps, in short. [docs/ios.md](docs/ios.md) has every command:
 
-**1. Build.**
+1. **Tools:** LLVM 19.1.7, Rust 1.98.1 with the iPhone target, Python 3.12 or newer.
+2. **Lift** the title's programs to arm64 libraries (`tools/lift-win`).
+3. **Build the package** (`tools/ios/package/package.py build`), sign it, install it.
+4. **Pack the game** (`tools/gpk-pack`), check the set (`tools/gpk-check`), copy it to the app's folder.
+5. **Convert the graphics programs** on the PC and copy the result.
+6. **Copy the settings** (`tools/ios/package/debug-settings.txt` as `baremetal.env`), open the app, tap **Checks**, then **Boot**.
 
-```bash
-tools/macos/native-setup.sh
-```
+Expect gaps. Nobody but us has gone this way, and a first run lacks graphics programs that later runs collect. What is known to be missing for "clone and build" is listed at the end of [docs/ios.md](docs/ios.md#what-is-still-missing).
 
-The script checks the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary (native arm64).
+### The test app
 
-**2. Run.** Point it at the folder that holds the title's main executable.
+The start page has a button for each step and the log below:
 
-```bash
-tools/macos/run-native.sh /path/to/your/title/folder
-```
+| Button | What it does |
+| --- | --- |
+| **Checks** | looks at the files, the graphics device, memory and the lifted libraries, and says what is missing |
+| **Boot** | starts the title. It refuses when too little room is empty on the phone |
+| **Log**, **Zip** | hand out the log, or the log with settings and missing programs, through the share sheet |
+| **Clean** | lists what the app no longer needs, and removes it on a second tap. Saves and packs are never touched |
+| **Compile** | makes graphics pipelines ahead of time |
+| **Pad**, arrows, **Enter**, **Esc** | the on-screen controller, and single keys |
+| **Sync** | fetches files from the PC. An offline build does not use it |
 
-A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+**Settings.** There are 533 switches named `BAREMETAL_*`, each a line in [docs/switches.md](docs/switches.md). The app reads them from `baremetal.env` in its folder in the Files app, at each start. [`debug-settings.txt`](tools/ios/package/debug-settings.txt) holds the 86 the test app runs with, each with a sentence.
 
-The lifted arm64 build is the only way to run the title on a Mac. On the first run, `run-native.sh` lifts the title: `tools/macos/lift-all.sh` translates its x86-64 code to arm64 ahead of time. This takes about 40 minutes, once per game build. Later runs reuse the lift. The launcher's **Build** lifts into the same folder. The lift holds code made from the game, so it stays outside the repository (under `~/Library/Application Support/BareMetalVI Launcher/lift/`) and is never shared.
-
-**3. Run into the lit world.** The speed and water fixes are on by default: a plain build gets them with no switches. Each one can be turned off with `=0` (for example `BAREMETAL_SUBMIT_THREAD=0`) to check whether it causes a problem; the list is the `approved_switches_are_on_by_default_and_zero_turns_them_off` test in `crates/baremetal-core/src/switches/mod.rs`. The reference command, which gives about 14 fps headless on an M5 Pro (48 GB, 20 GPU cores):
-
-```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=0 BAREMETAL_OUTPUT=1920x1080 BAREMETAL_RENDER_SCALE=0.6667 BAREMETAL_UPSCALER=6 tools/macos/run-native.sh --console series-x --seconds 480 /path/to/your/title/folder
-```
-
-To get the same frame rate as the reference Mac:
-
-- **Lift with the same display settings you run with.** The lift bakes in `BAREMETAL_OUTPUT`, `BAREMETAL_RENDER_SCALE` and `BAREMETAL_UPSCALER`; a lift made with other values runs slower or looks wrong. `run-native.sh` keeps one lift per game build and set of those values, shared by every checkout and worktree, so the command above lifts for its own values the first time. A folder given with `--lifted` or `BAREMETAL_LIFT_DIR` that was made with other values gets a warning; `--relift` lifts it again for the run's values.
-- **Series X** needs 32 GB and a Pro, Max or Ultra GPU (see above). On Series S, or on a smaller GPU, expect a lower frame rate.
-- **Build in release** (`native-setup.sh` does) and keep the toolchain pinned in `rust-toolchain.toml`.
-- **Let the shader cache fill.** Expect a black or slow window for the first minutes of the first run while shaders compile; later runs reuse the cache and reach full speed sooner.
-- Close other GPU-heavy apps; headless runs are a little faster than windowed ones.
-
-**4. Read the run.**
-
-```bash
-tools/macos/run-summary.sh
-```
-
-It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
-
-### The launcher app
-
-**Easiest: download it.** Get `BareMetalVI-Launcher.zip` from the newest `launcher-*` release on the [Releases page](https://github.com/BareMetalVI/BareMetalVI/releases), unzip it and move **BareMetalVI Launcher.app** to Applications. The app is not notarized, so the first time right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/BareMetalVI Launcher.app"`). Apple Silicon and macOS 14 or newer.
-
-**Or build it** from the repository root. This needs full Xcode, not only the Command Line Tools (SwiftUI's macros ship with Xcode; with the Command Line Tools alone the build stops with `plugin for module 'SwiftUIMacros' not found`). The script uses Xcode automatically when it is installed:
-
-```bash
-apps/macos-launcher/build-app.sh
-open "apps/macos-launcher/build/BareMetalVI Launcher.app"
-```
-
-The launcher builds and runs the runtime from a checkout of this repository: in **Settings → Builds** point it at your clone (or let it make one).
-
-On first launch, open **Settings → General** and choose the folder that contains the main executable. If macOS asks for access to Downloads, Desktop, or Documents, allow the launcher to read the folder.
-
-Select an existing build or use **Settings → Builds** to build one. **Play** uses the selected build's defaults. **Best picture** applies the workarounds from step 3 at full render scale. **Max FPS** sets 720p at full render scale. See the [launcher guide](apps/macos-launcher/README.md) for the other presets and tester reports.
+**Measuring.** The log holds the frame rate, the time of each part of a picture, memory, heat and how the last run ended. Over a cable, [`tools/ios/usb`](tools/ios/usb/README.md) starts a run with other settings, takes the log, records threads and power, and prints a summary.
 
 ### Controls
 
-| Keys | Pad |
+| | |
 | --- | --- |
-| Enter, Space | A |
-| Escape, Backspace | B |
-| X, Y | X, Y |
-| Arrow keys | D-pad |
-| W A S D | Left stick |
-| Tab | Menu |
-| Q, E | Shoulders |
-| Z, C | Triggers |
-
-A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
-
-Click inside the focused game window to capture the mouse. Press Escape or switch apps to release it.
-Mouse motion drives the stand-in pad's right stick. Left and right click drive the left and right triggers. Scroll up or down for the left or right shoulder.
-A physical controller takes priority when you use it. Set `BAREMETAL_MOUSE_LOOK=0` to turn off mouse look or change `BAREMETAL_MOUSE_LOOK_SENSITIVITY` to tune it.
-
-For testing the separate mouse device (#611), set `BAREMETAL_MOUSE=1`. In this mode, F12 toggles capture. Use `BAREMETAL_MOUSE=only` to disable the stand-in pad.
+| Controller | Xbox, DualShock 4, DualSense or any controller iOS knows, paired in Settings, Bluetooth |
+| On the screen | **Pad** shows Apple's on-screen controller: sticks, A, B, X, Y, LB, LT |
+| Alone, for tests | `BAREMETAL_KEYS` presses keys at given seconds |
 
 ## How we work
 
-Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rules, [AGENTS.md](AGENTS.md) what coding agents must know. The short form: nothing of the game comes in here, a number is measured or it is not written, and what was not tried on a phone is said to be so. For help see [SUPPORT.md](SUPPORT.md), for a security problem [SECURITY.md](SECURITY.md).
 
 ## Licence and credits
 
-Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
+GPL-3.0, like the original; see [LICENSE](LICENSE). If you give anyone a build, you must give them the source too. But do not give anyone a build: it holds code made from the game.
 
-This project grew out of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend and the shader translator's split-wave work were built here, by the maintainer and by everyone who sent pull requests, sweeps, traces and test runs while the project was public.
+- **BareMetalVI**, by its maintainer and contributors: https://github.com/BareMetalVI/BareMetalVI. This is a fork of it.
+- **VIctory**, by Marvisak and contributors: https://github.com/Marvisak/VIctory. The original grew out of it.
+- **VIctory for macOS**, by Pragyaan Gaur and contributors: https://github.com/pragyaangaur/VIctory-macOS.
+- **VIctory-Metal**, by bulbulogludemir: https://github.com/bulbulogludemir/VIctory-Metal. The original's lead for the probe tracer and the structure builder, used there with his permission.
+- **larp** (https://github.com/larpcity/larp) and its fork **VODKA** by skuza (https://github.com/skuza-oss/vodka), both GPL-3.0: the reading of the title's streaming memory, repairs of two faults in the title, and several findings about sound and loading are taken from them for the iPhone. The comments at those places say which.
+- **foxhound** (readmet3xt-lab) and **VIctory-macOS-halfwave50** (halfwave50), both GPL-3.0: parts the original took over, named in the code.
+- **libdeflate** by Eric Biggers (MIT) and **Zstandard** by Meta (BSD), whose decoders are in `crates/baremetal-inflate`, `crates/baremetal-hle/third_party` and `crates/baremetal-zstd` with their licences.
+- **FFmpeg** (LGPL-2.1 or later), whose WMA Pro decoder and tables the XMA2 decoder follows, and **AMD's addrlib** (MIT), which the texture layouts follow. The notices are in `crates/baremetal-formats`.
+- The Rust crates named in `Cargo.lock`, each under its own licence.
+
+The game, its name and everything in it belong to its owners. Apple's, Microsoft's and other names belong to theirs. None of them has anything to do with this project.
