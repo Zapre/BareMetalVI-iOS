@@ -1,0 +1,199 @@
+# Settings of the test build: what the installed app of 25 December 2026 ran with (build 202612251054).
+# Copy this file to the app's folder on the phone as baremetal.env (Files app, "On My iPhone", "BareMetal VI"), or send
+# it over USB. The app reads it at each start and says in its log what it took. NAME=VALUE, one a line; # is a comment.
+# "unset" stands for: leave this one at the program's own default. Every name is explained in docs/switches.md.
+#
+# This is the lowest look: 640x360, no sun shadows, no traffic, few people. Not every line is good for every scene.
+# One line of the phone's file is left out: BAREMETAL_SKIP_GROUPS only counted certain programs there.
+
+# --- Keys, pictures and saves
+# Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts. Default: unset.
+BAREMETAL_KEYS=86400:Enter
+# Size of the title's UI plane and the targets made from it, 16:9, as 2560x1440; title = its own (3840x2160). Default: the title's.
+BAREMETAL_UI_SIZE=1920x1080
+# Films from <BAREMETAL_GPK_DIR>/films/films.bin by the video hardware: on = only if its pictures are exact; any; off. Default: off.
+BAREMETAL_FILMS=on
+# Copies of the game's saves, one per start that finds them changed: so many of the newest stay, and the last day's. Default: 0.
+BAREMETAL_SAVES_KEPT=10
+# Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off. Default: off.
+BAREMETAL_INPUT_LATCH=1
+# Render scale 0.2 to 1.0 without another lift, in place of the lift's RENDER_SCALE; the picture gets softer; 0 = off. Default: unset.
+BAREMETAL_RENDER_SCALE_LOW=0.5
+# <rate>[:<behind>[:turn|watch]], as 30: pictures between the title's own; turn: led by the stick (expires 2027-01-06). Default: off.
+BAREMETAL_SMOOTH=0
+# Offline, at data the packs lack: on = a movie ends or goes dark, other reads wait; length = dark to its end; wait. Default: off.
+BAREMETAL_OFFLINE_GAPS=on
+# Without a source for missing pack data: objects whose bytes are not here are not loaded; log = only list them; off. Default: on if offline.
+BAREMETAL_OFFLINE_OBJECTS=on
+
+# --- What the log says
+# Seconds between memory-by-kind log lines; each stops the game for about a second; 0 or a non-number is off. Default: unset.
+BAREMETAL_TRACE_MEMORY=unset
+# Any value labels command buffers and reports GPU failures; names: no encoder status; counts: also empty indirect work. Default: unset.
+BAREMETAL_TRACE_GPU_FAILS=1
+# Logs the camera's place every 5 s and its drops, the title's distance factors, loading waits and the owner's pad mark. Default: off.
+BAREMETAL_TRACE_PLACE=1
+# Seconds between lines naming the busiest threads (0 = off); ,profile: sample the busiest title threads at 67 Hz too. Default: 30 on iOS, else off.
+BAREMETAL_THREAD_LOAD=0
+# Logs a fault stack line of unwound return addresses after each first-chance exception's fault line. Default: off.
+BAREMETAL_FAULT_STACK=1
+
+# --- The world: numbers of the title itself, and its clock
+# Numbers held in the title's data: names (sun_min=1e9), @<hex offset>:<f32|i32|u32|u64|u8>=<n>, task:...; off = none. Default: unset.
+BAREMETAL_TITLE_VALUES=sun_min=1e9,cascades=0xF1,cascade_dist=0.5,people=0,people2=0,scenario_people=0.25,scenario2=0.25,traffic=0,parked=0.25,far_faces=5,lamp_views=1,lamp_distance=0,decal_dist=0.3,people_lod=0.5,vehicle_lod=0.5,queue_mask=0
+# Longest step of the title's world in a frame in ms, 67 to 250 (over 100: game library with step_patch.py); 0 = its own. Default: the title's.
+BAREMETAL_WORLD_STEP_MS=150
+# With more reads waiting than this WORLD_STEP_MS is 100 at most (the title's own if 100) till few wait for 1 s; 0 off. Default: 0.
+BAREMETAL_WORLD_STEP_WAITS=600
+# Keeps the title's own indirect light (the sky outdoors) where it is brighter; 0: the stand-in replaces it (#54) (needs `BAREMETAL_AMBIENT`). Default: on.
+BAREMETAL_AMBIENT_KEEP=1
+# Keep mode: luminance cap on the kept indirect light, as a multiple of ambient light; 0 leaves it uncapped (#54) (needs `BAREMETAL_AMBIENT_KEEP`). Default: 16.
+BAREMETAL_AMBIENT_KEEP_CAP=16
+# 1/<of>: each face's network runs in one of every <of> frames (up to 16) and the face keeps its last shape between. Default: unset.
+BAREMETAL_FACE_TURNS=unset
+
+# --- Sound
+# Milliseconds between the starts of two rounds of the title's sound work, up to 100; title or 0 = its own 15. Default: the title's.
+BAREMETAL_SOUND_ROUND_MS=100
+# 1: a sound's end over its stream's count of 2 commands is taken, not refused (refused, that stream is lost for good). Default: off.
+BAREMETAL_SOUND_TAKE_OVER=1
+# 1: a sound packet that waits for the decoder when the title stops its sound is not decoded (its result is unused). Default: off.
+BAREMETAL_SOUND_STOPPED_SKIP=1
+# 1: logs every 10 s how many decoded sound packets were decoded in the minute before too (what keeping them saves). Default: off.
+BAREMETAL_SOUND_REPEATS=1
+
+# --- Loading
+# The title's budget for streamed textures and geometry in MiB, only ever lowered; title = its own (3977 as a Series S). Default: 2048 on iOS, else the title's.
+BAREMETAL_STREAM_BUDGET_MIB=2048
+# Longest wait (ms, to 16; try 4) of the title's streaming thread after a pass that could do nothing; needs a new lift. Default: 0.
+BAREMETAL_STREAM_WAIT_MS=4
+# MiB the streaming budget may grow to in play, by 128 while the title refuses and memory has room; serve 2560. Default: off.
+BAREMETAL_STREAM_GROW=2560
+# Seconds after which a pool page the title's pager let go is given back (file pools); 0 = never; force = untried. Default: 2 on iOS, else off.
+BAREMETAL_STREAM_GIVE_BACK=0
+# 1: test 256 MiB files under the 3977 MiB stream pool, requiring CPU and Metal alias checks before use. Default: off.
+BAREMETAL_SPLIT_STREAM_FILE=1
+# Offline: lists objects the title asked for this many seconds ago (20) and has not got, with where their bytes are. Default: off.
+BAREMETAL_OBJECTS_WAITING=20
+# MiB of unpacked pack data kept between reads, all packs together; over 32 also streams stored alone as xz; 0 = none. Default: 32.
+BAREMETAL_GPK_CACHE_MB=128
+
+# --- Threads
+# Thread QoS: io (no I/O throttle), path (frame's waits first, 2027-01-06), load (reads by need), streaming, sound; 0. Default: on on iOS, else off.
+BAREMETAL_THREAD_CLASSES=io,path,sound
+# Microseconds each Sleep(0)/SwitchToThread naps after 128 yields in a tight loop (the title's fence wait); 0 = yield. Default: 250 on iOS, else 0.
+BAREMETAL_YIELD_NAP_US=1000
+
+# --- Graphics programs (the first ones are part of the name of the translations' folder)
+# Turns before a vertex or mesh program's loop stops, if below SHADER_LOOP_LIMIT: caps draws whose loop counts are wrong. Default: unset.
+BAREMETAL_SHADER_GEOMETRY_LOOP_LIMIT=1024
+# 1: a texture at a heap slot a shader computes is read only where the slot holds one, else zeros (needs a prebake). Default: off.
+BAREMETAL_SHADER_HEAP_KIND_GUARD=1
+# 1: a mesh shader culls a primitive with a corner past its vertices; every mesh library changes (convert them first). Default: off.
+BAREMETAL_SHADER_MESH_INDEX_BOUNDS=1
+# Most threadgroups a mesh draw's indirect record may ask for, or it draws nothing; unset or 0: 2^22, as dispatches. Default: unset.
+BAREMETAL_MESH_GROUPS_MAX=65536
+# 1: a cold compute pipeline's Metal compile wait (the BVH builder's too) runs with the title and list locks released (#1). Default: off.
+BAREMETAL_COMPUTE_COMPILE_OFFLOCK=1
+# Threads, 0 to 4, that make the render and mesh pipelines earlier runs recorded, from the first render pipeline on. Default: 0.
+BAREMETAL_RENDER_WARM=2
+# RENDER_WARM makes only what this many of the last runs asked for (0: all; up to 8). Default: 0.
+BAREMETAL_RENDER_WARM_USED=4
+
+# --- Lamps: work whose result the title keeps. 1, the default of this source, makes lamps flicker
+# Work not done in every picture (tiles, ground pages) finds its textures whole and read again; 0: known tiles only. Default: on.
+BAREMETAL_KEPT_WORK=0
+
+# --- Memory: the game's memory is shown to the GPU in pieces, and textures shrink when the phone runs short
+# Pools: anon; file = temp files, outside the footprint; file:<MiB> large ones; file-below:<MiB> small ones; ,clean. Default: anon.
+BAREMETAL_POOL_BACKING=file,clean
+# With pool windows, what address-computing shaders get views of: live, graphics, commands, pages or all chunks. Default: live.
+BAREMETAL_POOL_PAIRS=pages
+# MiB of sampled host texture copies (not targets or depth) to keep; past it, least recently used first; 0: none. Default: unset.
+BAREMETAL_METAL_TEXTURE_BUDGET_MB=1024
+# Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU. Default: off.
+BAREMETAL_COLD_HEAP_EVICT=0
+# 0: per encoder; heap[:cap[:floor]] MiB: sets; pool[:cap[:floor]]: +pools on queues; pool-relief: idle go at pressure. Default: auto.
+BAREMETAL_METAL_RESIDENCY_SETS=pool-relief:16384:0
+# Each heap's residency set calls requestResidency after each commit instead of being made resident again. Default: off.
+BAREMETAL_METAL_REQUEST_RESIDENCY=1
+# A compute stage that also reads textures gets the null view for put-off store entries too (else each is logged). Default: off.
+BAREMETAL_STALE_VIEWS_MIXED=1
+# POOL_PAIRS=pages: shaders mark runs (measure); <frames> lets runs unmarked that long go; ,wired no grace; ,same remaps. Default: off.
+BAREMETAL_POOL_RUNS_IDLE=32,same
+# MiB a run of pool pages may be at most, below the pool's own: a used run is wired whole; unset or 0: none. Default: unset.
+BAREMETAL_POOL_RUNS_LONGEST_MB=4
+# With BAREMETAL_POOL_PAIRS=pages, 1: pool pages only sampled textures lie on get no GPU view (it reads host copies). Default: off.
+BAREMETAL_POOL_TEXTURE_PAGES=0
+# With POOL_PAIRS=pages, 1: a gone run's buffer goes once no heap entry names it and its work is done. Default: off.
+BAREMETAL_POOL_RELEASE_GONE_RUNS=1
+# With POOL_RELEASE_GONE_RUNS, 1 rewrites at GPU idle and paced waits for over 64 MiB and normally 500 ms. Default: off.
+BAREMETAL_POOL_RELEASE_REWRITE=paced
+# With POOL_RUNS_IDLE=<frames>: loading-screen frames count too, so runs go during loading (the world reads zeros first). Default: off.
+BAREMETAL_POOL_RUNS_IDLE_LOADING=1
+# A texture made without its finest mips gets them once work names it, not when the title maps them (loading). Default: off.
+BAREMETAL_TEXTURE_TOPS_WHEN_NAMED=1
+# Frees memory/constant views no view heap names; measure: counts them, frees none (#53, expires 14 days after merge). Default: off.
+BAREMETAL_VIEWS_RECLAIM=1
+# % over the texture budget past which shown textures idle 16 submissions shrink at once (expires 14 days after merge). Default: unset.
+BAREMETAL_TEXTURE_SHRINK_FAR_OVER=25
+# MiB of system wired memory past which the texture budget comes down by the excess; 0 or not a number: off. Default: 8192 on iOS, else unset.
+BAREMETAL_TEXTURE_WIRED_CEILING_MB=7168
+# Wired memory past its ceiling counts only as far as less than this many MiB are free or in file pages; serve 1280. Default: unset.
+BAREMETAL_WIRED_ROOM_MB=1280
+# 1: one hash per resolved mapping; range: signatures kept till the change log meets them; verify, range-verify compare. Default: off.
+BAREMETAL_POOL_MAP_SIGNATURE=1
+# 1 drops mip 0 (side >= 1024), 2 mip 1 too (>= 4096), 3 data maps to 256; ,retained reads kept mips (review 2027-01-05). Default: unset.
+BAREMETAL_TEXTURE_DROP_TOP_MIP=2,retained
+# 1: the budget shrinks shown textures after 5 s unnamed; its last resort waits 15 of 20 s past the ceiling and is undone. Default: off.
+BAREMETAL_TEXTURE_PATIENCE=1
+# memcpy, memmove, memset of the title's own vcruntime140.dll from the host: on, off; auto = on with TEXTURE_WRITE_WATCH. Default: auto.
+BAREMETAL_HOST_MEMORY_COPIES=on
+# Covered copies of at most this many KiB keep their entries (16 to try; needs TEXTURE_MARKS=1); 0: none do. Default: 0.
+BAREMETAL_COVERED_KEEP_KIB=16
+# Covered copies stay shown in this many MiB, those unused longest as small ones (128 to try; TEXTURE_MARKS=1); 0: off. Default: 0.
+BAREMETAL_COVERED_HOLD_MIB=128
+# 1: entries take a texture made again once the work in flight cannot meet it, and it is resident by then. Default: off.
+BAREMETAL_TEXTURE_SWAP_WAIT=1
+
+# --- Less work for each picture
+# 1: a command buffer's encoders are chained by fences; 2: across buffers too, and a set's queue waits on no event. Default: off.
+BAREMETAL_ORDER_ENCODERS=2
+# MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit. Default: 300.
+BAREMETAL_TEXTURE_SCAN_MBPS=30
+# 1/verify: off-runs by run; runs/runs-verify/runs-submission skip builds; +-patch/-patch-verify: patch (table_patch.rs). Default: off.
+BAREMETAL_MEMORY_TABLE_FAST=runs-patch
+# 1 caches depth-twin texture lookups and scans only bound slots; verify compares (#1, expires 2026-12-17). Default: off.
+BAREMETAL_TWIN_FAST=1
+# 1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16). Default: 1.
+BAREMETAL_ENTRIES_PAGE_LIVE=1
+# 1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17). Default: off.
+BAREMETAL_NOTE_WRITTEN_FAST=1
+# 1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16). Default: 1.
+BAREMETAL_NOTE_WRITTEN_MEMO=1
+# 1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16). Default: off.
+BAREMETAL_QUICK_BUFFER_CLEANUP=1
+# 1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17). Default: off.
+BAREMETAL_BAKE_SCAN_FAST=1
+# 1 uses a dense per-heap ensure memo with hoisted borrows. verify compares legacy (#1, expires 2026-12-17). Default: off.
+BAREMETAL_ENSURE_FAST=1
+# 0: a texture made again isn't shown again by entries showing it; buffers|ranges(-verify): see native/buffer_epoch.rs. Default: on.
+BAREMETAL_REMIRROR=ranges
+# 1 reuses read-only sampled image descriptors across slots after disjoint mapping changes with REMIRROR=ranges. Default: off.
+BAREMETAL_SAMPLED_REPLAY=1
+# 1 checks sampled image tickets and clears a mismatched sampled image on a failed replacement with REMIRROR=ranges. Default: off.
+BAREMETAL_STRICT_SAMPLED=1
+# 1 checks live resources in a sharded registry instead of safe_read; verify compares (#1, expires 2026-12-17). Default: off.
+BAREMETAL_RESOURCE_REGISTRY=1
+# 1: a page mapped over another costs one kernel call instead of five, and own memory is not asked about. Default: off.
+BAREMETAL_MAP_FAST=1
+# 0 records binds under the title lock; targets: target binds, clears leave it; queue: copies, creations too, 2027-01-06. Default: on.
+BAREMETAL_LIST_BINDS_LOCAL=targets,queue
+# Entries past a checked descriptor table whose views are prefetched (16; 16,slots: the heap's own state too); 0: none. Default: 0.
+BAREMETAL_TABLE_AHEAD=16
+# 1: a texture made again with other levels is filled before entries show it; zeros of unmapped pages never replace one. Default: off.
+BAREMETAL_TEXTURE_FILL_FIRST=1
+# 1: writes, mappings and placements the host hears of say which textures are read again, before work names them. Default: off.
+BAREMETAL_TEXTURE_MARKS=1
+# How the view table is shared: open = without a lock; lock = one lock per use; check = lock until this device tested it. Default: open.
+BAREMETAL_VIEW_TABLE=check

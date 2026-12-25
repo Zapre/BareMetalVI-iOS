@@ -1,0 +1,22 @@
+# Where things lie on your PC. Copy this file to package.toml (git ignores that one) and change the folders.
+# Relative paths count from the repository's top folder.
+
+# Folders of our own output: never inside the repository, never on a drive that is nearly full.
+out = "D:/bmvi/out"             # packages, receipts and link files
+target = "D:/bmvi/target"       # cargo's target folder, about 10 GB after a full build
+
+# clang and ld64.lld of LLVM 19 (docs/ios.md). Leave it out if BAREMETAL_IOS_LLVM is set.
+llvm = "D:/bmvi/llvm/bin"
+
+# The lifted libraries (tools/lift-win). They are made from your own copy of the game: keep them to yourself.
+lift = ["D:/bmvi/lift-work/dist"]
+
+# How the app is known to the phone. Another identifier installs beside an app that is there already.
+bundle-id = "org.baremetalvi.app"
+name = "BareMetal VI"
+
+# The settings file that goes to the phone beside the app. It is only checked here, never packed.
+settings = "tools/ios/package/debug-settings.txt"
+
+jobs = 3                        # compile jobs at once
+# profile = "D:/bmvi/host.profdata"   # optional, tools/ios/host-profile/README.md

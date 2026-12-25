@@ -89,14 +89,14 @@ def png(size: int) -> bytes:
             + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
 
 
-def info_plist(build_id: str) -> dict:
+def info_plist(build_id: str, bundle_id: str = BUNDLE_ID, name: str = APP_NAME) -> dict:
     return {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleExecutable": APP_NAME,
-        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleIdentifier": bundle_id,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": APP_NAME,
-        "CFBundleDisplayName": APP_NAME,
+        "CFBundleDisplayName": name,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "0.1.0",
         "CFBundleVersion": build_id,
@@ -115,6 +115,7 @@ def info_plist(build_id: str) -> dict:
         "CADisableMinimumFrameDurationOnPhone": True,  # allow 120 Hz presentation
         # Game Mode (iOS 18.6 and later): less background work beside the game while it is on screen.
         "LSSupportsGameMode": True,
+        "GCSupportsGameMode": True,
         "LSApplicationCategoryType": "public.app-category.games",
         "GCSupportsControllerUserInteraction": True,
         "GCSupportedGameControllers": [{"ProfileName": "ExtendedGamepad"}],
@@ -257,6 +258,8 @@ def main():
     ap.add_argument("--out", type=Path, default=REPO / "target" / "ios", help="work and output folder")
     ap.add_argument("--target-dir", type=Path, default=None, help="cargo target dir (default: cargo's own)")
     ap.add_argument("--features", default="", help="cargo features of baremetal-ios")
+    ap.add_argument("--bundle-id", default=BUNDLE_ID, help="another one installs beside an app already on the phone")
+    ap.add_argument("--name", default=APP_NAME, help="the name under the icon")
     ap.add_argument("--lift", type=Path, action="append", default=[],
                     help="folder of lifted dylibs to put in Frameworks/ (never in the repo); may be given more than once")
     ap.add_argument("--variant", action="append", default=[], metavar="NAME=DIR",
@@ -358,7 +361,7 @@ def main():
 
     print("bundle")
     with open(app / "Info.plist", "wb") as f:
-        plistlib.dump(info_plist(build_id), f, fmt=plistlib.FMT_BINARY)
+        plistlib.dump(info_plist(build_id, a.bundle_id, a.name), f, fmt=plistlib.FMT_BINARY)
     (app / "PkgInfo").write_bytes(b"APPL????")
     (app / "AppIcon60x60@2x.png").write_bytes(png(120))
     (app / "AppIcon60x60@3x.png").write_bytes(png(180))
