@@ -1,0 +1,6 @@
+{"version": 1, "name": "Example", "made": "2026-12-23T14:35+10:00", "bytes": 2097164, "sum": "1479a000d2b11049805df199df58577fd4d81cf98bfe1a27793ef2922a7c992a", "files": [
+{"path": "levels.rpf.gpk", "bytes": 2097155, "sha256": "d9af2ebc0b9216464ff03024ce6881925f46d4b6b381d02815944ad99bead715", "ends": "036de70472b30908e36149337195ba2914f4e0acd624fd9077aea1291dba2f20", "parts": {"mib": 1, "sha256": ["30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58", "ee78cd29d3a534713b36e6ff6fa3668c8a8f851a542d5eb2401c25ca4e057d02", "361e48d0308f20e32dba5fb56328baf18d72ef0ccb43b84f5c262d2a6a1fc6c8"]}, "what": "Streets, buildings and land"},
+{"path": "films/films.bin", "bytes": 5, "sha256": "db944067d6c7762bee2cd7cc3c55e9f35ccea4e885fa17930856aefe784a1b52", "ends": "93cf4e8512f21b328e4bff0d9b889ed7140c7221cc253e797a82b6ae3046e5e3", "what": "Videos"},
+{"path": "game.exe", "bytes": 4, "in": "game", "sha256": "6ca5cab77e702c787b4c14b3d3bf26bad43da606be6eed04ab0b9720120ae081", "ends": "c6068ef9913c71417d341bd453b3ebb4ed78197f6b07ab6307d3b4ae18a332df", "what": "Game program"},
+{"path": "levels.rpf.gpk.done", "bytes": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "ends": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "what": "Streets, buildings and land"}
+]}

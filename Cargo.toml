@@ -28,6 +28,9 @@ baremetal-backend = { path = "crates/baremetal-backend" }
 baremetal-recomp = { path = "crates/baremetal-recomp" }
 baremetal-rt = { path = "crates/baremetal-rt" }
 baremetal-zstd = { path = "crates/baremetal-zstd" }
+baremetal-json = { path = "crates/baremetal-json" }
+baremetal-setup = { path = "crates/baremetal-setup" }
+baremetal-cable = { path = "crates/baremetal-cable" }
 baremetal-inflate = { path = "crates/baremetal-inflate" }
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 

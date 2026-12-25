@@ -14,8 +14,8 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "c", "h",
-    "cpp", "def", "m", "swift",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "c", "h", "cpp", "def", "m", "swift",
     // Build and packaging scripts for the phone, run on a PC (tools/ios, tools/lift-win): our own
     // text like the shell scripts above, still under every other check here.
     "py",
@@ -40,34 +40,125 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     // Our own test shaders, compiled from the .hlsl beside them, so the Metal
     // tests run without a DXC install. Nothing from the game.
-    ("crates/baremetal-metal/tests/affine.dxil", "synthetic Metal test shader"),
-    ("crates/baremetal-metal/tests/fixtures/heap_ps.dxil", "compiled from heap_ps.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/heap_rw.dxil", "compiled from heap_rw.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/sample2d.dxil", "compiled from sample2d.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/sample2d_grad.dxil", "compiled from sample2d_grad.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/sample2darray.dxil", "compiled from sample2darray.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/sample3d.dxil", "compiled from sample3d.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/tex_fill.dxil", "compiled from tex_fill.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/tri_ps.dxil", "compiled from tri_ps.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/tri_vs.dxil", "compiled from tri_vs.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/tri_ms.dxil", "compiled from tri_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/tri_ms_payload.dxil", "compiled from tri_ms.hlsl with AMPLIFIED"),
-    ("crates/baremetal-metal/tests/fixtures/tri_as.dxil", "compiled from tri_as.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_ps.dxil", "compiled from mesh_ps.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_exec_ms.dxil", "compiled from mesh_exec_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_fullscreen_ms.dxil", "compiled from mesh_fullscreen_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_solid_ps.dxil", "compiled from mesh_solid_ps.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_limit_ms.dxil", "compiled from mesh_limit_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_limit_ps.dxil", "compiled from mesh_limit_ps.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_over_ms.dxil", "compiled from mesh_over_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_part_ms.dxil", "compiled from mesh_part_ms.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/mesh_part_right_ms.dxil", "compiled from mesh_part_ms.hlsl with RIGHT"),
-    ("crates/baremetal-metal/tests/fixtures/uint_fill.dxil", "compiled from uint_fill.hlsl"),
-    ("crates/baremetal-metal/tests/fixtures/water_minmax_fill.dxil", "compiled from water_minmax_fill.hlsl"),
+    (
+        "crates/baremetal-metal/tests/affine.dxil",
+        "synthetic Metal test shader",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/heap_ps.dxil",
+        "compiled from heap_ps.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/heap_rw.dxil",
+        "compiled from heap_rw.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/sample2d.dxil",
+        "compiled from sample2d.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/sample2d_grad.dxil",
+        "compiled from sample2d_grad.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/sample2darray.dxil",
+        "compiled from sample2darray.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/sample3d.dxil",
+        "compiled from sample3d.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tex_fill.dxil",
+        "compiled from tex_fill.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tri_ps.dxil",
+        "compiled from tri_ps.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tri_vs.dxil",
+        "compiled from tri_vs.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tri_ms.dxil",
+        "compiled from tri_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tri_ms_payload.dxil",
+        "compiled from tri_ms.hlsl with AMPLIFIED",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/tri_as.dxil",
+        "compiled from tri_as.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_ps.dxil",
+        "compiled from mesh_ps.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_exec_ms.dxil",
+        "compiled from mesh_exec_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_fullscreen_ms.dxil",
+        "compiled from mesh_fullscreen_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_solid_ps.dxil",
+        "compiled from mesh_solid_ps.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_limit_ms.dxil",
+        "compiled from mesh_limit_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_limit_ps.dxil",
+        "compiled from mesh_limit_ps.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_over_ms.dxil",
+        "compiled from mesh_over_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_part_ms.dxil",
+        "compiled from mesh_part_ms.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/mesh_part_right_ms.dxil",
+        "compiled from mesh_part_ms.hlsl with RIGHT",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/uint_fill.dxil",
+        "compiled from uint_fill.hlsl",
+    ),
+    (
+        "crates/baremetal-metal/tests/fixtures/water_minmax_fill.dxil",
+        "compiled from water_minmax_fill.hlsl",
+    ),
     // shortcut: one source file over the size limit, until it is split into modules.
-    ("crates/baremetal-shader/src/emit/lower.rs", "hand-written translator source, over the size limit"),
-    ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),
-    ("tools/swizzle/xor_reference.py", "reference model for the swizzle tests"),
+    (
+        "crates/baremetal-shader/src/emit/lower.rs",
+        "hand-written translator source, over the size limit",
+    ),
+    (
+        "tools/swizzle/gen_xor_tables.py",
+        "script that generates the swizzle tables",
+    ),
+    (
+        "tools/swizzle/xor_reference.py",
+        "reference model for the swizzle tests",
+    ),
+    // The two faces of the setup program for the PC: free fonts, reduced to the letters that are used, with their
+    // licences beside them. The program has no network to fetch them from.
+    (
+        "apps/baremetal-setup-pc/web/fonts/display.woff2",
+        "the free font Antonio (SIL OFL 1.1, OFL-Antonio.txt)",
+    ),
+    (
+        "apps/baremetal-setup-pc/web/fonts/text.woff2",
+        "the free font Hanken Grotesk (SIL OFL 1.1, OFL-HankenGrotesk.txt)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.
@@ -184,11 +275,19 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    // The page of the setup program for the PC: our own text and drawings, and only in its web folder.
+    let pc_page = path.starts_with("apps/baremetal-setup-pc/web/")
+        && matches!(ext.as_deref(), Some("html" | "css" | "js" | "svg"));
+    // The window of the builder: our own C# source and its manifest, and only in its folder.
+    let builder_window = path.starts_with("tools/rebuild/window/")
+        && matches!(ext.as_deref(), Some("cs" | "manifest"));
     // Our own pictures for the README (drawings and screenshots of the Mac
     // port, never game content), and only in docs/images.
     let readme_art = path.starts_with("docs/images/")
         && matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "gif"));
     let allowed = readme_art
+        || pc_page
+        || builder_window
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

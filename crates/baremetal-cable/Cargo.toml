@@ -1,0 +1,44 @@
+[package]
+name = "baremetal-cable"
+description = "Files from this computer straight into the app's Documents on an iPhone, over the cable. Speaks with the phone itself, without any code of Apple's."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A phone that does not exist: a small server that speaks the same services and can be told what goes wrong. For
+# tests, here and in the program that uses this crate.
+made-up = []
+
+[dependencies]
+# What a set is made of, what an unfinished file is called, SHA-256.
+baremetal-setup.workspace = true
+# TLS with the phone (Apache-2.0 OR ISC OR MIT). `ring` does its arithmetic; `tls12` for older versions of iOS.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# SHA-1, the only hash the phone's file service makes itself (MIT OR Apache-2.0). Four times as quick as `ring`'s,
+# which matters with a USB 3 cable.
+sha1 = "0.10.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# The tests need the made-up phone.
+baremetal-cable = { path = ".", features = ["made-up"] }
+tempfile.workspace = true
+
+[[example]]
+name = "made_up_phone"
+required-features = ["made-up"]
+
+[[example]]
+name = "cable_speed"
+required-features = ["made-up"]
+
+[lints]
+workspace = true

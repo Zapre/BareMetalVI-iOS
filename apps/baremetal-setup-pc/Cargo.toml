@@ -1,0 +1,52 @@
+[package]
+name = "baremetal-setup-pc"
+description = "BareMetal VI Setup: the one program on the PC that makes the game set and brings it to the iPhone."
+version.workspace = true
+edition.workspace = true
+# One above the workspace, for File::try_lock: the second start finds the first one by it.
+rust-version = "1.89"
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# tools/pc/pack_setup.py builds it for release and calls the file "BareMetal VI Setup.exe" (cargo allows no
+# spaces in the name of a program).
+[features]
+# A folder that plays the iPhone, with everything that can go wrong: for tests and for pictures of the pages.
+stand-in = []
+
+[dependencies]
+baremetal-cable.workspace = true
+baremetal-json.workspace = true
+baremetal-setup.workspace = true
+# The same hashes as crates/baremetal-setup; used here directly, because a copy that goes on needs a hash that
+# was begun before the program was closed (src/sha.rs).
+sha2 = { version = "0.10", features = ["compress"] }
+# Packs graphics programs that lie about as single files (src/graphics.rs); the workspace has it for its zlib streams.
+zlib-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# The made-up iPhone of the cable's own tests. It never gets into the program itself.
+baremetal-cable = { workspace = true, features = ["made-up"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

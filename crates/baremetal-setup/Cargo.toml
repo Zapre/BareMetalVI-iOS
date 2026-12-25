@@ -1,0 +1,23 @@
+[package]
+name = "baremetal-setup"
+description = "The game's files on the phone: checking them, bringing them in, mending them. Nothing of iOS in it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baremetal-json.workspace = true
+# Hashes on every processor but arm64, where src/sha.rs uses the processor's own instructions (this crate
+# has them there only through a C file, which the build for iOS cannot make).
+sha2 = { version = "0.10", features = ["compress"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -66,9 +66,23 @@ fn main() -> Result<()> {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::Switches { seeded: true, .. } => switches::seeded(),
         Cmd::Switches { check: false, .. } => switches::write(&root),
-        Cmd::Switches { check: true, verbose, .. } => switches::check(&root, verbose),
-        Cmd::PictureDiff { reference, candidate, min_ssim, max_shift, allow_missing } => {
-            let limits = picture::Limits { min_ssim, max_shift, allow_missing };
+        Cmd::Switches {
+            check: true,
+            verbose,
+            ..
+        } => switches::check(&root, verbose),
+        Cmd::PictureDiff {
+            reference,
+            candidate,
+            min_ssim,
+            max_shift,
+            allow_missing,
+        } => {
+            let limits = picture::Limits {
+                min_ssim,
+                max_shift,
+                allow_missing,
+            };
             if picture::run(&reference, &candidate, &limits)? > 0 {
                 std::process::exit(1);
             }

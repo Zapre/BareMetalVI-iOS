@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BareMetal VI Setup</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="look.css">
+<link rel="stylesheet" href="setup.css">
+</head>
+<body>
+
+<!-- Behind every page: a picture if the program was packed with some, else the two letters; the dark side for the words. -->
+<div id="scene" aria-hidden="true">
+  <p class="letters">VI</p>
+  <div class="places"></div><div class="dark"></div><div class="cut"></div><div class="people"></div><div class="edges"></div><div class="calm"></div>
+</div>
+
+<div id="all">
+  <header class="bar">
+    <div id="back"></div>
+    <svg id="brand" role="img" aria-label="BareMetal VI, Setup for your PC"><text class="brand-name"></text><text class="brand-by"></text></svg>
+  </header>
+  <main id="page">
+    <section class="words" id="words" aria-live="polite"></section>
+    <section class="side" id="side"></section>
+    <section class="strip" id="strip"></section>
+  </main>
+</div>
+
+<div id="sheet" class="sheet" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="pictures.js"></script>
+<script src="setup.js"></script>
+</body>
+</html>

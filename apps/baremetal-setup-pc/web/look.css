@@ -1,0 +1,174 @@
+/* The look of the app on the phone, for a window on the PC: fonts, colours, shapes, buttons, rows.
+ *
+ * The same names and values as apps/baremetal-ios/web/base.css and app.css, with one difference: every size is in
+ * rem, and one rem follows the window. So a window of 1280 x 800 and a whole screen of 1920 x 1080 show the same
+ * page. Straight, sharp, dark: no round corner, no glow, no gradient on a part. One lean for every slanted cut.
+ * One accent, only for what is chosen, for progress, for what is wrong, and for the VI of the name.
+ */
+
+@font-face {
+  font-family: "BM Head"; /* Antonio, SIL OFL 1.1, fonts/OFL-Antonio.txt */
+  src: url("fonts/display.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: block;
+}
+@font-face {
+  font-family: "BM Text"; /* Hanken Grotesk, SIL OFL 1.1, fonts/OFL-HankenGrotesk.txt */
+  src: url("fonts/text.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark;
+  font-size: clamp(14px, min(1.25vw, 2vh), 24px);
+
+  --font-display: "BM Head", "Arial Narrow", sans-serif; /* headlines and buttons; always capitals */
+  --font-text: "BM Text", "Segoe UI", sans-serif;
+
+  --bg: #0c0a11;
+  --panel: #14111b;
+  --panel-2: #1d1926;
+  --line: rgba(255, 255, 255, 0.16);
+  --line-2: rgba(255, 255, 255, 0.34);
+  --text: #f3eee6;
+  --soft: #cbc4cf;
+  --muted: #a9a1b5;
+  --accent: #ff7a4d;
+  --ink: #0c0a11;
+  --lit: rgba(255, 255, 255, 0.09);
+
+  --hair: 1px;
+  --mark: 3px;
+  --lean: 0.18;
+
+  --edge: 4rem; /* left and right of everything */
+  --foot: 2.5rem;
+  --bar: 6.5rem;
+  --tall: 3rem; /* a button */
+
+  --calm: 280ms;
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --calm: 0ms; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); }
+body { font: 400 1.0625rem / 1.45 var(--font-text); -webkit-font-smoothing: antialiased; user-select: none; }
+h1, h2, p, ol { margin: 0; padding: 0; }
+ol { list-style: none; }
+button, input { font: inherit; color: inherit; margin: 0; }
+button { background: none; border: 0; border-radius: 0; padding: 0; text-align: left; cursor: pointer; }
+svg, img { display: block; }
+[hidden] { display: none !important; }
+
+.icon { flex: none; width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: butt; stroke-linejoin: miter; stroke-miterlimit: 8; }
+
+/* ---- type */
+
+.eyebrow { margin: 0 0 0.75rem -0.06em; font: 600 1rem/1 var(--font-display); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.h1, .h2 { font-family: var(--font-display); font-weight: 700; line-height: 1; letter-spacing: 0.012em; text-transform: uppercase; }
+.h1 { font-size: 5.5rem; white-space: nowrap; }
+.h1.long { font-size: 3.6rem; }
+.h2 { font-size: 2rem; }
+.text { margin-top: 1rem; max-width: 27rem; line-height: 1.45; color: var(--soft); text-wrap: pretty; overflow-wrap: anywhere; }
+.text p + p { margin-top: 0.25rem; }
+
+/* ---- buttons: straight plates; the one solid plate of a page ends in the lean */
+
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 1.6rem; }
+.btn {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 7rem; min-height: var(--tall); padding: 0 1.4rem;
+  font: 600 1.0625rem/1 var(--font-display); letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap;
+  color: var(--text); background: rgba(12, 10, 17, 0.6); box-shadow: inset 0 0 0 1px var(--line-2);
+  transition: background 120ms, color 120ms;
+}
+.btn:hover { background: var(--panel-2); }
+.btn:active { background: var(--text); color: var(--ink); }
+.btn.main { font-weight: 700; background: var(--text); color: var(--ink); box-shadow: none; }
+.btn.main:hover { background: #fff; }
+.btn.main:active { background: var(--accent); }
+.words .btn.main { padding-right: 1.75rem; background: none; isolation: isolate; }
+.words .btn.main::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; background: var(--text); transition: background 120ms;
+  clip-path: polygon(0 0, 100% 0, calc(100% - var(--tall) * var(--lean)) 100%, 0 100%);
+}
+.words .btn.main:hover::before { background: #fff; }
+.words .btn.main:active::before { background: var(--accent); }
+.btn[disabled] { opacity: 0.4; pointer-events: none; }
+
+/* a word that can be pressed, beside a row or in the bar */
+.word { font: 600 1rem/1 var(--font-display); letter-spacing: 0.045em; text-transform: uppercase; white-space: nowrap; color: var(--soft); transition: color 120ms; }
+.word:hover { color: var(--text); }
+.word:active { color: var(--accent); }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+
+/* ---- a line of a list: what it is, what is known of it, a mark, a button; fine lines between them */
+
+.row {
+  position: relative; display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) 1.4rem 7.6rem; column-gap: 1.1rem; align-items: center;
+  min-height: 4.6rem; padding: 0.7rem 0; border-top: var(--hair) solid var(--line);
+}
+.row:last-child { border-bottom: var(--hair) solid var(--line); }
+.row b { display: block; font-size: 1.0625rem; line-height: 1.3; font-weight: 600; }
+.row p { font-size: 0.9rem; line-height: 1.4; color: var(--muted); text-wrap: pretty; overflow-wrap: anywhere; }
+.row p + p.path, .row b + p { margin-top: 0.1rem; }
+.row .path { color: var(--soft); }
+.path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row > .word { justify-self: end; padding: 0.8rem 0 0.8rem 0.8rem; }
+.row .mark { width: 1.2rem; height: 1.2rem; justify-self: center; }
+.row[data-mark="warn"] .mark, .row[data-mark="bad"] .mark { color: var(--accent); }
+/* looked for right now */
+.row[data-mark="busy"]::after { content: ""; position: absolute; left: 0; bottom: -1px; width: 22%; height: 2px; background: var(--muted); animation: roam 1.8s ease-in-out infinite alternate; }
+@keyframes roam { from { transform: translate3d(0, 0, 0); } to { transform: translate3d(354%, 0, 0); } }
+
+/* one of several can be chosen */
+.row.pick { padding-left: 1.2rem; padding-right: 1.2rem; margin-top: -1px; border-bottom: var(--hair) solid var(--line); transition: background 120ms; }
+.row.pick:first-child { margin-top: 0; }
+.row.pick:hover { background: rgba(255, 255, 255, 0.045); }
+.row.pick > .cover { position: absolute; inset: 0; }
+.row.pick > .word { position: relative; }
+.row.pick::before { content: ""; position: absolute; left: 0; top: -1px; bottom: -1px; width: var(--mark); background: var(--accent); opacity: 0; transition: opacity 180ms var(--ease); }
+.row.pick[data-chosen]::before { opacity: 1; }
+.row.pick[data-chosen] { background: var(--lit); }
+.row.cannot { padding-left: 1.2rem; padding-right: 1.2rem; }
+.row.cannot b, .row.cannot > .icon:first-child { color: var(--soft); }
+
+/* ---- progress */
+
+.meter { position: relative; height: 5px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
+.meter i { position: absolute; inset: 0; background: var(--accent); transform-origin: 0 50%; transform: scaleX(0); transition: transform 300ms linear; }
+.meter.halted i { background: var(--muted); }
+
+/* ---- what lies over a page, and a word at its edge */
+
+.sheet { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: rgba(7, 6, 9, 0.8); animation: arrive var(--calm) both; }
+.sheet-box {
+  position: relative; display: flex; flex-direction: column; width: min(40rem, 90vw); max-height: calc(100vh - 4rem); padding: 2rem 2.2rem 2.1rem;
+  background: var(--panel); box-shadow: inset 0 0 0 var(--hair) var(--line-2);
+}
+.sheet-box .text { max-width: none; }
+.sheet .rows { min-height: 0; overflow-y: auto; margin-top: 1.2rem; }
+.sheet .row { grid-template-columns: 1.6rem minmax(0, 1fr); min-height: 3.6rem; }
+.sheet .row > .icon.mark { display: none; }
+.sheet .buttons { flex: none; }
+.sheet .steps { margin-top: 1rem; display: grid; gap: 0.55rem; }
+.sheet .steps li { display: grid; grid-template-columns: 1.6rem 1fr; color: var(--soft); }
+.no { font: 600 1.15rem/1.35 var(--font-display); color: var(--text); }
+.toast {
+  position: fixed; left: 50%; bottom: 2rem; z-index: 30; transform: translateX(-50%); max-width: 42rem; padding: 0.9rem 1.3rem;
+  background: var(--panel); box-shadow: inset 0 0 0 var(--hair) var(--line-2), inset var(--mark) 0 0 var(--accent);
+  opacity: 0; pointer-events: none; transition: opacity var(--calm);
+}
+.toast.on { opacity: 1; }
+@keyframes arrive { from { opacity: 0; } }
+
+/* a list that goes on below its edge: a straight bar, as thin as it can still be taken hold of */
+* { scrollbar-width: thin; scrollbar-color: var(--muted) transparent; }

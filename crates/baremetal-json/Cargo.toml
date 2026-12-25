@@ -1,0 +1,11 @@
+[package]
+name = "baremetal-json"
+description = "JSON read and written without another library, for the app's own small files and its page."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
