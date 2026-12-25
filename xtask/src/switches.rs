@@ -94,6 +94,126 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "BAREMETAL_TEST_ENV_5E2B",
         "a variable the Win32 environment test sets and reads",
     ),
+    (
+        "BAREMETAL_GPK_DIR",
+        "the folder of the packed game files: the iPhone app sets it for itself, tools and tests for a run",
+    ),
+    (
+        "BAREMETAL_GPK_GAME",
+        "the folder the title sees the packed files in: the iPhone app sets it for itself",
+    ),
+    (
+        "BAREMETAL_MSC_PREBUILT",
+        "the folder of the graphics programs translated on the PC: the iPhone app sets it for itself",
+    ),
+    (
+        "BAREMETAL_MISS_CONNECTIONS",
+        "a number of the PC link of tools/ios/transfer_server.py, not of the runtime",
+    ),
+    (
+        "BAREMETAL_MISS_HARD_S",
+        "a number of the PC link of tools/ios/transfer_server.py, not of the runtime",
+    ),
+    (
+        "BAREMETAL_SYNC_CONNECTIONS",
+        "a number of the PC link of tools/ios/transfer_server.py, not of the runtime",
+    ),
+    (
+        "BAREMETAL_PROBE",
+        "the address watch of tools/lift-win, compiled into a lift only when it is asked for",
+    ),
+    (
+        "BAREMETAL_PROBE_HITS",
+        "the address watch of tools/lift-win, compiled into a lift only when it is asked for",
+    ),
+    (
+        "BAREMETAL_PROBE_WHEN",
+        "the address watch of tools/lift-win, compiled into a lift only when it is asked for",
+    ),
+    (
+        "BAREMETAL_KEEP_CONTROL",
+        "a size or seed of a random test in baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_KEEP_SEED",
+        "a size or seed of a random test in baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_KEEP_WORLDS",
+        "a size or seed of a random test in baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_TABLE_TEST_MS",
+        "a size or seed of a random test in baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_TABLE_WORLDS",
+        "a size or seed of a random test in baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY_FROM",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY_POLICIES",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY_POLICY",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY_ROWS",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_POOL_REPLAY_TURN",
+        "an input of the replay tests in baremetal-gpu (tools/pool-replay)",
+    ),
+    (
+        "BAREMETAL_STUDY_FRAMES",
+        "an input of the table studies among the tests of baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_STUDY_PROFILE",
+        "an input of the table studies among the tests of baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_STUDY_TOWN",
+        "an input of the table studies among the tests of baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_STUDY_TYPED",
+        "an input of the table studies among the tests of baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_STUDY_WARM",
+        "an input of the table studies among the tests of baremetal-gpu",
+    ),
+    (
+        "BAREMETAL_TEST_CLANG",
+        "the compiler the tests of baremetal-recomp build their C with",
+    ),
+    (
+        "BAREMETAL_TEST_CONVERTER",
+        "the shader converter a test of baremetal-metal runs, if there is one",
+    ),
+    (
+        "BAREMETAL_TEST_FIXTURES",
+        "the folder of test libraries of baremetal-metal",
+    ),
+    (
+        "BAREMETAL_TEST_PROGRAMS",
+        "a folder of programs a test of baremetal-gpu reads",
+    ),
+    (
+        "BAREMETAL_TYPED_PROGRAMS",
+        "a folder of programs a test of baremetal-gpu reads",
+    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.
@@ -213,7 +333,8 @@ struct Code {
     literals: BTreeMap<String, Vec<String>>,
     /// Each `NAME` that code reaches as `switches::NAME`.
     registry_uses: BTreeSet<String>,
-    /// Each `$BAREMETAL_X` or `${BAREMETAL_X...}` a script expands.
+    /// Each `$BAREMETAL_X` or `${BAREMETAL_X...}` a script expands, and what the C text of the lift
+    /// tools reads.
     script_reads: BTreeSet<String>,
 }
 
@@ -226,6 +347,11 @@ fn scan_code(root: &Path) -> Result<Code> {
     for file in tracked(root, &["*.sh"])? {
         if let Ok(text) = std::fs::read_to_string(root.join(&file)) {
             code.script_reads.extend(shell_reads(&text));
+        }
+    }
+    for file in tracked(root, &["tools/lift-win/*.py"])? {
+        if let Ok(text) = std::fs::read_to_string(root.join(&file)) {
+            code.script_reads.extend(c_reads(&text));
         }
     }
     for file in tracked(root, &["*.rs", "*.c", "*.h", "*.m"])? {
@@ -381,12 +507,21 @@ fn exact_literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Each `NAME` in `switches::NAME` on one line of code.
+/// Each `NAME` in `switches::NAME` or `switches::{A, B}` on one line of code.
 fn registry_uses(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(at) = rest.find("switches::") {
         let body = &rest[at + "switches::".len()..];
+        if let Some(list) = body.strip_prefix('{') {
+            let list = &list[..list.find('}').unwrap_or(list.len())];
+            let names = list
+                .split(',')
+                .map(|n| n.split_whitespace().next().unwrap_or(""));
+            out.extend(names.filter(|n| is_name(n)).map(str::to_owned));
+            rest = list;
+            continue;
+        }
         let len = body
             .bytes()
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
@@ -398,6 +533,21 @@ fn registry_uses(line: &str) -> Vec<String> {
         rest = &body[len..];
     }
     out
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Each switch the C text in a lift tool reads: `getenv("BAREMETAL_X")` in a `.py` of tools/lift-win.
+fn c_reads(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| line.contains("getenv(\"BAREMETAL_"))
+        .flat_map(exact_literals)
+        .collect()
 }
 
 /// The line without a trailing `//` comment (a `//` inside a string literal is kept).
@@ -675,6 +825,16 @@ mod tests {
             ["BUFFER_FAST", "ALL"]
         );
         assert!(registry_uses("baremetal_core::switches::find(name)").is_empty());
+        assert_eq!(
+            registry_uses("use baremetal_core::switches::{SOUND_ROUND_MS, self, STEP as S};"),
+            ["SOUND_ROUND_MS", "STEP"]
+        );
+    }
+
+    #[test]
+    fn a_lift_tool_reads_in_c() {
+        let text = "s = getenv(\"BAREMETAL_A\");\n'BAREMETAL_B': on\nx = \"BAREMETAL_C\"";
+        assert_eq!(c_reads(text), ["BAREMETAL_A"]);
     }
 
     #[test]
