@@ -8,13 +8,45 @@
 # ---------------------------------------------------------------------------
 
 # Build output
-/target/
+target/
+/target-*/
+__pycache__/
+*.pyc
 /apps/macos-launcher/.build/
 /apps/macos-launcher/build/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
 /baremetal.toml
+/baremetal.env
+/tools/ios/package/package.toml
+.env
+.venv/
+
+# iPhone packages, what goes into them, and what a signing service gives you
+*.ipa
+*.ipa.part
+/Payload/
+*.dylib
+*.a
+*.o
+*.tbd
+*.mobileprovision
+*.p12
+*.cer
+*.pem
+*.key
+key.txt
+
+# What comes back from a phone or a run: logs, crash reports, recordings, profiles
+*.log
+/logs/
+*.ips
+*.crash
+*.kdbuf
+*.stackshot*
+*.profraw
+*.profdata
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -26,6 +58,10 @@
 /extracted/
 /cache/
 /out/
+/bootpack/
+/films/
+/lift/
+/dist/
 
 # Executables, libraries, symbols
 *.exe
@@ -52,6 +88,11 @@
 *.dat
 *.pak
 *.rpf
+*.ttpf
+*.gpk
+*.gpk.*
+*.metallib
+*.air
 *.dds
 *.ktx
 *.ktx2
