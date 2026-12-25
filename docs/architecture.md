@@ -1,34 +1,66 @@
 # Architecture
 
+A program for the console becomes an iPhone app in two places. The **PC** does everything that takes long, needs Apple's
+converter, or is forbidden on a phone. The **phone** runs the result.
+
 ```
- user's files (outside repo)             baremetal
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► baremetal-pipeline + baremetal-game
-                                         (baremetal-formats, baremetal-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► baremetal-loader ────► title code (lifted to arm64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         baremetal-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         baremetal-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         baremetal-shader ◄─► cache_dir
+ PC (Windows)                                              iPhone
+ ─────────────────────────────                             ───────────────────────────────────────────
+ title's programs ─► lift_input, baremetal-recomp ─► C     BareMetal.app (signed)
+                     clang, ld64.lld ─► libraries ───────►   Frameworks/  lifted title code, librt
+ this source ──────► cargo, ld64.lld, own stubs ─────────►   BareMetal    app + runtime (Rust)
+                                                               │
+ game archives ────► pack.py, make_set.py ─► packs ──────►   Documents/bootpack ─► gpk reader ─┐
+                                                               │                                │
+ console shaders ──► translation_map (DXIL) ─────────────►   Documents/translations ─┐          │
+                     prebake + Apple's converter ────────►   Documents/library-cache ┤          │
+                                                               │                     ▼          ▼
+                                                             lifted code ─► baremetal-hle ─► baremetal-gpu ─► Metal
 ```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files (`baremetal translate --cache`) is
-only a warm-up: it fills the same cache, under the same key. With
-`--pipelines` it also makes the host pipelines of the title's shader pack
-into the pipeline library, from the creation streams the engine would pass
-(`baremetal-game` builds them, `baremetal-gpu` reads them as it reads the
-title's), so a run finds them under the names it gives them itself.
+## What is different from the Mac
+
+| | Mac (the original) | iPhone (this fork) |
+|---|---|---|
+| Lifted code | made on the Mac, loaded from a folder | made on Windows, signed inside the app; iOS loads no other code |
+| System libraries | Apple's SDK | link stubs made from the app's own list of missing names, and our own C declarations |
+| Graphics converter | Apple's library, called while the title runs | not there on iOS: every library is made on the PC |
+| Game files | the original archives | packs (GPK2), read in pieces, in one reader for all ways the title reads |
+| Memory | 16 GB and more | about 6.6 GB for everything: the title's memory is shown to the GPU in pieces, pools lie in files, textures shrink, the streaming budget is lowered |
+| Screen, input, sound | AppKit, keyboard and mouse, Core Audio | UIKit without compiled Objective-C, controllers and Apple's on-screen pad, an audio session that survives calls |
+| Threads | many equal cores | 2 fast and 4 small cores: who may run where is asked of iOS by thread class |
+| End of a run | exit code, crash report | iOS may end the app at any time: a heartbeat, a last log line and MetricKit say afterwards how it ended |
+
+The rest of the page, from the crates on, is the original's and holds for both. Where it speaks of host Windows and host
+D3D12, on the phone these are `baremetal-hle/src/host_posix` and `baremetal-gpu/src/native` with `baremetal-metal`.
+
+## One picture on the phone
+
+1. The title's threads, as lifted arm64 code, work out the world and write console commands into their memory.
+2. At a submission `baremetal-gpu` reads these commands, finds the pipelines, and brings descriptors, tables and textures to
+   what Metal needs. In town this is the longest part of a picture (222 to 337 ms on 25 December 2026, [status.md](status.md)).
+3. `baremetal-metal` encodes and commits it.
+4. The picture, 640x360 with the lowest look, is made larger by the title's own upscaler or ours, and shown. Optionally the
+   smoother puts pictures between two real ones (`BAREMETAL_SMOOTH`).
+
+## The game files
+
+A pack holds the ranges of one archive as entries: the original's bytes, or a stream unpacked and packed again with xz or
+zstd. The reader (`baremetal-hle/src/modules/gpk.rs`) answers in the original's offsets, so the title never knows. A stream
+asked for in packed form is packed again, bit for bit as the original was. Beside a pack may lie layers that fill gaps. The
+same reader is compiled for the PC in `tools/gpk-check`, which proves a set against the original.
+
+## The graphics programs
+
+Both folders are looked up by content. A translation's folder is named by the translator's source and the options, a
+library by the bytes it was made from and the converter's version. What the phone finds in neither is noted, so that the PC
+can make it ([ios.md](ios.md#7-the-graphics-programs)).
+
+## A PC beside the phone, or none
+
+A build may fetch what it lacks from a PC in the owner's private network while the title runs. The test app is built with
+`--offline`: it opens no such connection, and what is not on the phone is missing in the picture or waited for
+(`BAREMETAL_OFFLINE_GAPS`, `BAREMETAL_OFFLINE_OBJECTS`).
 
 ## Crates
 
@@ -41,9 +73,15 @@ title's), so a run finds them under the names it gives them itself.
 | `baremetal-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `baremetal-shader` | Xbox shader containers → host shaders |
 | `baremetal-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
+| `baremetal-metal` | Metal: buffers, encoders, pipelines, the shader library cache; on the PC the two converting programs |
+| `baremetal-backend` | what the GPU host asks of a graphics backend, a stand-in for tests, the smoother |
+| `baremetal-platform` | memory, threads and waiting on Apple systems |
+| `baremetal-recomp`, `baremetal-rt` | x86-64 to C for arm64, and the runtime that code needs |
+| `baremetal-zstd`, `baremetal-inflate` | fast decoders for the packs (Zstandard, libdeflate) |
 | `baremetal-pipeline` | converter trait, content-addressed cache |
 | `baremetal-game` | title-specific formats, build identities, hooks |
-| `apps/baremetal` | command-line front end |
+| `apps/baremetal-ios` | the iPhone app |
+| `apps/baremetal` | command-line front end, the Mac app |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 

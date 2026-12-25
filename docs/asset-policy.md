@@ -3,6 +3,8 @@
 **Nothing from the game is ever stored in this repository.** Everything is
 built on the user's machine from files the user supplies. The same applies
 to other titles used for testing, and to any other proprietary material.
+This is the original project's rule. The fork keeps it whole and adds what
+the iPhone brings with it.
 
 ## Not allowed
 
@@ -12,7 +14,15 @@ In any form (files, string literals, fixtures, snapshots, docs):
 * the executable or any part of it: data sections, strings, tables,
   resources, code beyond the signatures below;
 * anything derived from those: converted assets, decompiled or
-  disassembled code, shader dumps, extracted tables, screenshots.
+  disassembled code, shader dumps, extracted tables, screenshots;
+* what this port makes from the game: lifted C and lifted libraries, packs
+  (`.gpk` and what lies beside them), films and sounds in a new form,
+  translated and converted graphics programs, recorded traces, saves;
+* packages: an `.ipa` holds lifted code, so it is game data, and it is not
+  given to anybody;
+* files of Apple's SDK or Metal Shader Converter, and of Microsoft's GDK;
+* anything private: certificates, signing profiles, keys, logs with folder
+  names, addresses of people.
 
 ## Allowed
 
@@ -28,8 +38,9 @@ In any form (files, string literals, fixtures, snapshots, docs):
 `crates/baremetal-formats/src/bcpack-tables.bin` (about 78 KB): the constant
 tables of the BCPack format (entropy models, index rank tables, control
 codes, per-format dictionaries). A BCPack stream cannot be decoded without
-exactly these tables and they cannot be derived, so they ship with baremetal
-by the project owner's decision (2026-11-23), entered as an exception in
+exactly these tables and they cannot be derived, so the original project
+ships them by its owner's decision (2026-11-23), and this fork took them over
+with the code. They are entered as an exception in
 `xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
@@ -39,6 +50,11 @@ accepted.
 Outside the repository, configured in `baremetal.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
 (default `%LOCALAPPDATA%\baremetal\cache`).
+
+The tools of the iPhone port take their folders as arguments, from
+`tools/ios/package/package.toml` (ignored by git) or from
+`BAREMETAL_IOS_WORK`, whose default lies in the user's home folder. On the
+phone everything lies in the app's own folder.
 
 ## Enforcement
 
@@ -55,6 +71,7 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 
 ## If something slips through
 
-A follow-up commit is not enough. Rewrite history
-(`git filter-repo --path <file> --invert-paths`), force-push, and have
-everyone re-clone.
+A follow-up commit is not enough. Take the repository off the public first,
+rewrite history (`git filter-repo --path <file> --invert-paths`), force-push,
+and have everyone clone again. A key or certificate that was in it for a
+minute is burnt: replace it.
