@@ -24,6 +24,11 @@ name = "sound_check"
 path = "src/sound_check.rs"
 test = false
 
+# for tools/rebuild (the game files made again)
+[[bin]]
+name = "dump"
+path = "../rebuild/dump.rs"
+
 [dependencies]
 baremetal-core = { path = "../../crates/baremetal-core" }
 baremetal-formats = { path = "../../crates/baremetal-formats" }

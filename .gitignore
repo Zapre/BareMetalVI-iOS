@@ -124,3 +124,6 @@ Thumbs.db
 # Private notes, kept out of the repository
 HANDOFF.md
 /runs/
+
+# The ready builder package for the Releases page (tools/rebuild/README.md): programs are never committed.
+/release/

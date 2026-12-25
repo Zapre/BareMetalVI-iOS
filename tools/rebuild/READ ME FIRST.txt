@@ -1,0 +1,35 @@
+BAREMETAL VI REBUILD
+
+This folder makes two things out of your own copy of the game, on any PC: the app for your iPhone, with the game's program
+translated for its ARM processor, and the game's files. Nothing has to be installed. There is no app (.ipa) in this folder,
+and none is needed: a new one is made.
+
+STEPS
+  1. Double-click "BareMetal VI Rebuild". If Windows warns: "More info", "Run anyway".
+  2. It looks for your game. If it is not found, or it is another one: "Select your game folder".
+  3. Look at the place for the result. "Change" chooses another drive.
+  4. Press "Start" and leave it alone. The window shows how far it is and how long it still takes.
+  5. At the end press "Open the result". What to do with the iPhone is written there, step by step.
+  You can stop at any time. Start it again and it goes on where it was.
+
+BRING TO THE OTHER PC
+  1. this whole folder, with everything in it
+  2. the original game for the PC, unchanged, version 1.0.2.1, 224 GB (not needed if it is on that PC already)
+  Your saved games are not in here, only in the backup and on the iPhone.
+
+HOW TO CARRY IT
+  Copy the folder as it is onto a USB drive, or take the .zip that lies ready beside it. Do not zip it yourself with Windows
+  Explorer: that first needs as much room again on drive C:.
+  At the other PC, unpack the zip first (right-click, "Extract All"), best near the beginning of a drive.
+
+THE OTHER PC NEEDS
+  Windows 10 or 11 with 64 bit, an Intel or AMD processor from about 2010 on (quicker from about 2015 on),
+  8 GB of memory, better 16, and about 135 GB of free room for the result, on a drive with NTFS or exFAT, not FAT32.
+  No internet, no administrator.
+  Time: about 11 to 14 hours on a very quick PC (16 cores), about a day with 6 to 8 cores, up to 2 days with 4. These are
+  estimates; the window tells the time for your PC.
+
+IF SOMETHING IS WRONG, the window says what, and what to do. Starting it again is always safe. Your game is only read.
+If the window itself makes trouble: "If the window does not open" does the same work with questions in a text window.
+Never change or delete anything in "tools" and "finished": some of it cannot be made from the game. Keep a second copy of
+this folder. For whoever helps you: "HOW IT WORKS.md" in "tools", and "details.txt" in the result's "rebuild work".
