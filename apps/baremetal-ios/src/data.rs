@@ -74,7 +74,7 @@ pub fn apply_environment() -> Vec<String> {
     let docs = documents();
     // SAFETY: called from `main` before any other thread exists (or as `reapply_environment` says).
     let mut set = unsafe { baremetal_hle::launch::read_settings(&docs) };
-    // The GPU side's defaults, with the cache folder agreed in IOS_PORT.md.
+    // The GPU side's defaults, with the cache folder agreed in docs/history/port-start.md.
     let fetched = std::fs::read_to_string(docs.join("phone-defaults.txt")).ok();
     if fetched.is_some() {
         set.push("settings: phone defaults from Documents/phone-defaults.txt".to_owned());

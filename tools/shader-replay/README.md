@@ -16,7 +16,7 @@ The crate has its own `[workspace]` and `Cargo.lock`, like `tools/lift-win`. `op
 
 Two runtime files go beside `shader-replay.exe`, and nothing is installed system-wide:
 
-* `D3D12\D3D12Core.dll`: an Agility SDK runtime of version 1.620. The executable exports `D3D12SDKVersion = 620` and `D3D12SDKPath = ".\D3D12\"` (`build.rs`, `src/agility.rs`). Windows 10's own runtime reports shader model 6.5 at most, and translated programs are SM 6.6. A Microsoft-signed 1.620.2 copy was already on this PC (`Desktop\Larp\bin\D3D12`). `d3d12SDKLayers.dll` of the same version, beside it, lets `probe --debug-layer` turn the debug layer on.
+* `D3D12\D3D12Core.dll`: an Agility SDK runtime of version 1.620. The executable exports `D3D12SDKVersion = 620` and `D3D12SDKPath = ".\D3D12\"` (`build.rs`, `src/agility.rs`). Windows 10's own runtime reports shader model 6.5 at most, and translated programs are SM 6.6. Microsoft gives it out as the NuGet package `Microsoft.Direct3D.D3D12`; version 1.620.2 was used. `d3d12SDKLayers.dll` of the same version, beside it, lets `probe --debug-layer` turn the debug layer on.
 * WARP: see "WARP" below.
 
 `shader-replay probe` creates each device without submitting anything. It says whether each one runs SM 6.6 and which `d3d10warp.dll` and `D3D12Core.dll` were loaded.

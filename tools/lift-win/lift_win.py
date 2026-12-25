@@ -280,7 +280,7 @@ def main():
             log(f'link {stem}: {lib.stat().st_size / (1 << 20):.1f} MB ({text_size(lib) / (1 << 20):.1f} MB code), {wall:.0f} s')
             save()
     if a.dist:
-        # The form the app bundle takes (IOS_PORT.md, shell conventions 3): one flat folder, librt.dylib and
+        # The form the app bundle takes (docs/history/port-start.md, shell conventions 3): one flat folder, librt.dylib and
         # lib<stem>.dylib, install names @rpath/<file>; `tools/ios/build_ipa.py --lift <this folder>`.
         dist = Path(a.dist).resolve()
         for root in (game, ROOT):

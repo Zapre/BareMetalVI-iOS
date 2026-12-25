@@ -282,7 +282,7 @@ The owner signs and installs each `.ipa` with their signing service. On this PC,
 It could sign for real with the owner's certificate and profile, if their service hands those out;
 nothing depends on it.
 
-## Lifted code in the bundle (agreed layout, see IOS_PORT.md)
+## Lifted code in the bundle (agreed layout, see docs/history/port-start.md)
 
 iOS loads only code that is inside the signed app. The lifted dylibs therefore go to
 `BareMetal.app/Frameworks/` (`build_ipa.py --lift DIR`), each with install name

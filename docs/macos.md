@@ -1,5 +1,8 @@
 # macOS port status
 
+> **From the original project, for the Mac.** This fork is built on Windows for the iPhone, and nobody here has a Mac to try
+> this on. The page is kept because both share one code base. For the iPhone read [ios.md](ios.md).
+
 This file tracks the work to run baremetal on Apple Silicon Macs. No game files are used or needed for any step that is marked as done.
 
 Route A records findings from the retired Wine route. For native macOS setup and launch instructions, see the [README](../README.md#get-it-running). The Windows test runner is [test-wine.sh](../tools/macos/test-wine.sh).
