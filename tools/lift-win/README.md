@@ -292,6 +292,26 @@ while a full pool refuses for minutes. With the margin the first fit comes as so
 Two units hold this: `--only tu_00003.c,tu_00167.c` writes just these, for a lift whose other units stay as they are. A
 unit that has an earlier form of the changes (`hot_patch.py` keeps them) gets the new one in its place.
 
+## The title's garbage collector: `gc_patch.py`
+
+**Every lift made with `BAREMETAL_LIFT_ABI_SPILL` needs this change.** The title's script machine moves young objects.
+Its native code may hold a pointer to one over an allocation, because the collector first looks through each thread's
+stack and registers and leaves alone what they point to. With the option a caller's rbx, rsi, rdi and r12-r15 stay in
+arm64 registers and on the host's stack, where the collector does not look: the object moves, its old place is cleared,
+and the caller goes on with the old address. Seen on the phone while a save was loading (a read of 0x6c in `f_53c7f30`,
+three starts, each with the object of r12 at its new place already).
+
+```
+python tools\lift-win\gc_patch.py <units> [<other patched units> ...] <lift input>\<stem>.exe <patched>
+python tools\lift-win\rebuild.py <work> <base dist> <new dist> --units <units> [--units ...] --units <patched> --reuse <lift folder>
+python tools\lift-win\check\gc_check.py <base dist>\lib<stem>.dylib <new dist>\lib<stem>.dylib <lift input>\<stem>.exe <check folder>
+```
+
+A thread that writes itself down for the collector now also keeps the words of its host registers and host stack that
+can be pointers, and the collector pins what they point to, by the title's own functions (`gc_patch.h`). Nothing else
+changes, no switch belongs to it, and it needs nothing new of the app. `check/gc_check.py` runs the arm64 code of both
+finished libraries with a made-up heap: the one before must lose the object as on the phone, the one after must keep it.
+
 ## Long steps of the title's world: `step_patch.py`
 
 The host can let the title's world step by the time a frame took, up to 250 ms (`BAREMETAL_WORLD_STEP_MS`,

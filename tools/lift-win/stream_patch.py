@@ -50,14 +50,14 @@ DIGEST = '09484ab32d1c28a440ff4f3a49be0e541b6cbd727cd7c223343106f087ba678a'
 START = re.compile(r'^__attribute__\(\(noinline\)\) void (f_[0-9a-f]+)\(Cpu \*c\) \{ FUNC_PROLOGUE(?:_Y)?\(\);$')
 
 
-def digest(exe: Path):
-    """SHA-256 over the code in READ, from the file (no load-time patch touches these functions)."""
+def digest(exe: Path, read=READ):
+    """SHA-256 over the code in `read`, from the file (no load-time patch touches these functions)."""
     d = exe.read_bytes()
     pe = struct.unpack_from('<I', d, 0x3c)[0]
     n, opt = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
     sections = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(n)]
     h = hashlib.sha256()
-    for rva, size in READ:
+    for rva, size in read:
         at = next(raw + rva - va for vsize, va, rawsize, raw in sections if va <= rva and rva + size <= va + rawsize)
         h.update(d[at:at + size])
     return h.hexdigest()
