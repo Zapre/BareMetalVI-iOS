@@ -1,0 +1,54 @@
+name: Measurement
+description: Frame rate, power, memory or loading time, before and after a change or on one build.
+title: "[Measured] <place>: <what>"
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A number is worth something only with its place, build, settings and the heat of the phone. Describe the place in words, without pictures of the game.
+  - type: input
+    id: phone
+    attributes:
+      label: iPhone model and iOS version
+      placeholder: "iPhone 17 Pro Max, iOS 27.0.1"
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build number and commit
+    validations:
+      required: true
+  - type: input
+    id: place
+    attributes:
+      label: Place and movement
+      placeholder: "town, standing at a crossing"
+    validations:
+      required: true
+  - type: input
+    id: order
+    attributes:
+      label: Order and length of the runs
+      description: Runs in turns (base, change, base) show the drift by heat.
+      placeholder: "base 60 s, change 60 s, base 60 s"
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers
+      value: |
+        | | Base | Change | Base again |
+        | --- | --- | --- | --- |
+        | Real pictures a second | | | |
+        | Watts, or limit in watts | | | |
+        | Memory of the app, MB | | | |
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings that differ from tools/ios/package/debug-settings.txt
+      render: text

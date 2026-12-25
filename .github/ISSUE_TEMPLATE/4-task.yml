@@ -1,0 +1,23 @@
+name: Task or idea
+description: A piece of work, or something you would like to see.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should be true when this is done, in one or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How it will be checked
+      description: A test, a run on the PC, or a run on the phone (docs/ROADMAP.md says which goals come first).
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: Plan
+      description: Files and steps, if you know them.

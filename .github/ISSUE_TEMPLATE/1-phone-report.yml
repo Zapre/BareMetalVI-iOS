@@ -1,0 +1,80 @@
+name: Phone report
+description: You ran the app on an iPhone. Say how far it got and what went wrong.
+title: "[Phone] <model>: <how far it got>"
+labels: ["phone report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying it. Never attach game files, packs, an .ipa, lifted libraries or pictures of the game. Describe in words what you saw.
+        Known faults are listed in docs/status.md: about 3 to 5 pictures a second in town, lamps that drop out now and then, choppy sound.
+  - type: input
+    id: phone
+    attributes:
+      label: iPhone model
+      description: The full name, as in Settings, General, About. Only the iPhone 17 Pro Max was ever tried.
+      placeholder: "iPhone 17 Pro Max, 256 GB"
+    validations:
+      required: true
+  - type: input
+    id: ios
+    attributes:
+      label: iOS version
+      placeholder: "27.0.1"
+    validations:
+      required: true
+  - type: input
+    id: signing
+    attributes:
+      label: How the app was signed
+      description: The signing service or your own developer account, and whether it grants "increased memory limit" and "extended virtual addressing". Never post a certificate, profile or key.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Build number and commit
+      description: The build number is in the first line of the log. The commit is in the receipt beside your .ipa.
+      placeholder: "202612251054, commit abc1234"
+    validations:
+      required: true
+  - type: dropdown
+    id: reached
+    attributes:
+      label: How far did it get?
+      options:
+        - It did not install
+        - It closed at the start or in the checks
+        - Black screen after Boot
+        - Films and menus
+        - It stopped while the story was loading
+        - The world, and then it stopped
+        - The world, and it kept running
+    validations:
+      required: true
+  - type: input
+    id: room
+    attributes:
+      label: Empty room on the phone before the start
+      description: In GB. The game takes several more GB while it runs.
+      placeholder: "18 GB"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw instead. Was the phone hot? For how long had it run?
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: The lines of your baremetal.env that differ from tools/ios/package/debug-settings.txt, or "none".
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The file logs/baremetal.log from the app's folder in the Files app (or the summary of tools/ios/usb/report.py). Read it first and take out what you do not want to show. It holds folder names and settings.
+    validations:
+      required: true
