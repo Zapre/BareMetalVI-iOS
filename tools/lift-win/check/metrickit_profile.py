@@ -12,7 +12,7 @@ a runtime function, or a host Rust function. Frames of binaries it cannot find k
 
 Printed: the report's CPU and wall time; samples by binary; self samples by function (the leaf frames); inclusive
 samples (a function counted once per sample however often it recurs); the callers of the top functions. With
-`--pcs` (needs llvm-objdump: D:\port\ios\toolchain\bin or LIFT_LLVM), each leaf sample in a lifted image is also
+`--pcs` (needs llvm-objdump: LIFT_LLVM or BAREMETAL_IOS_LLVM), each leaf sample in a lifted image is also
 classed by the instruction at the sampled pc and the one before it: a barrier (`dmb`), an atomic, an acquire or
 release access (`ldapr`, `stlr`), a plain load or store (with its base register), `yield`, or other. That says how
 much of the lifted code's time is memory ordering and how much is register traffic.
@@ -146,7 +146,7 @@ LINE = re.compile(r'^\s*[0-9a-f]+:\s+(.*)$')
 
 
 def objdump():
-    llvm = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+    llvm = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
     return str(llvm / 'llvm-objdump.exe') if (llvm / 'llvm-objdump.exe').exists() else str(llvm / 'llvm-objdump')
 
 
@@ -205,7 +205,7 @@ def show(p, top=40):
 
 def self_test():
     """A dylib of two functions built here (nothing from a game), a report written for it, and the counts."""
-    llvm = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+    llvm = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
     clang, lld = llvm / 'clang.exe', llvm / 'ld64.lld.exe'
     if not clang.exists():
         clang, lld = llvm / 'clang', llvm / 'ld64.lld'

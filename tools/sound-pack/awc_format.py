@@ -198,7 +198,7 @@ SET_PACKET_LOSS_PERC = 4014
 def lib():
     global _DLL
     if _DLL is None:
-        path = os.environ.get('LIBOPUS', r'D:\port\tools\libopus\opus.dll')
+        path = os.environ.get('LIBOPUS', 'opus.dll')
         _DLL = ctypes.CDLL(path)
         _DLL.opus_encoder_create.restype = ctypes.c_void_p
         _DLL.opus_encoder_create.argtypes = [ctypes.c_int32, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]

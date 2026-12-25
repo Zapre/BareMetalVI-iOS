@@ -20,7 +20,7 @@ r"""Build the iPhone app on a PC with no Mac and no Apple SDK: unsigned BareMeta
    code library of that size (NOPs) for the "does the phone take an image this large" check.
 Pass --offline to force local reads and skip link setup even if a key file exists.
 Otherwise the key file made by `transfer_server.py --new-key` (default
-D:\port\ios\transfer\key.txt) is baked into the app, with the server's name (default port-pc) and
+<BAREMETAL_IOS_WORK>/key.txt) is baked into the app, with the server's name (default port-pc) and
 a numeric fallback address (default: this PC's tailnet address). Without a key file the app is
 built with no link and uses local data. The builder discards inherited link settings.
 Lifted code, packs and shader libraries are game-derived: an .ipa that holds them is for the
@@ -267,7 +267,7 @@ def main():
                     help="ship DIR as data/NAME in the bundle; the app copies it to Documents/NAME (repeatable, merges)")
     ap.add_argument("--blob-mb", type=int, default=0, help="add Frameworks/libblob.dylib: this many MiB of generated code")
     ap.add_argument("--offline", action="store_true", help="build without a transfer key and always use read-only local overlays")
-    ap.add_argument("--link-key", type=Path, default=Path(r"D:\port\ios\transfer\key.txt"),
+    ap.add_argument("--link-key", type=Path, default=ios_env.work_dir() / "key.txt",
                     help="key file shared with transfer_server.py (never in the repository)")
     ap.add_argument("--server", default="port-pc", help="the PC's name on the private network, optionally :port")
     ap.add_argument("--server-fallback", default=None, help="numeric address tried after the name (default: tailscale ip -4)")

@@ -325,7 +325,7 @@ pub fn main(args: Vec<String>) {
     let corpus = spec
         .corpus
         .clone()
-        .unwrap_or_else(|| crate::corpus::DEFAULT_CORPUS.into());
+        .map_or_else(crate::corpus::default_corpus, Into::into);
     let (_, container) = match crate::corpus::load(Path::new(&corpus), &spec.shader) {
         Ok(c) => c,
         Err(e) => return write("error", &[("error", e)]),

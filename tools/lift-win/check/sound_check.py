@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
-CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
+CLANG = os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe')
 UNITS = ['tu_00213.c', 'tu_00214.c', 'tu_00219.c', 'tu_00228.c', 'tu_00234.c', 'tu_00235.c']
 WANTED = ['4d9f6c0', '4dccdd0', '4dcd7d0', '4dcdfc0', '4e5eb50', '4e5f5e0', '4e5f640', '4dcd260', '4dcd540', '4dcd580', '4dcdff0',
           '4fc7ac0', '5594c50', '5336eb0', '5337000', '5337180', '55d6820', '55d6280', '55d7930', '55d71c0', '55d7120']

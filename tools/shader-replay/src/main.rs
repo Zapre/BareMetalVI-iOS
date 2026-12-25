@@ -3,7 +3,7 @@
 //! README.md for the safety model and the run spec. Windows only.
 //!
 //! Everything it writes (containers, DXIL, outputs) is game data and goes under
-//! `D:\port\ios\bmvi\replay\`, never into the repository.
+//! `<BAREMETAL_IOS_WORK>/replay/`, never into the repository.
 
 // `rustfmt::skip`: `cargo fmt` here must not reformat that file (another crate's).
 #[allow(dead_code)]
@@ -32,7 +32,20 @@ use std::path::{Path, PathBuf};
 
 use settings::Settings;
 
-pub const REPLAY_ROOT: &str = "D:/port/ios/bmvi/replay";
+pub fn replay_root() -> PathBuf {
+    work_dir().join("replay")
+}
+
+/// The folder for this PC's own files (tools/ios/ios_env.py has the same rule).
+pub fn work_dir() -> PathBuf {
+    std::env::var_os("BAREMETAL_IOS_WORK").map_or_else(
+        || {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+            PathBuf::from(home.unwrap_or_default()).join("BareMetalVI-iOS-work")
+        },
+        PathBuf::from,
+    )
+}
 
 fn usage(why: &str) -> ! {
     eprintln!(
@@ -64,7 +77,7 @@ fn parse_common(args: impl Iterator<Item = String>) -> Common {
     let mut c = Common {
         settings: Settings::default(),
         phone_env: true,
-        corpus: PathBuf::from(corpus::DEFAULT_CORPUS),
+        corpus: corpus::default_corpus(),
         out: None,
         rest: Vec::new(),
         flags: Vec::new(),
@@ -108,7 +121,10 @@ pub fn check_out(dir: &Path) -> PathBuf {
         .to_string()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    if s.starts_with("d:/port/bmvi-ios") {
+    let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let repo = std::path::absolute(repo).and_then(std::fs::canonicalize);
+    let repo = repo.map(|r| r.display().to_string().replace('\\', "/").to_ascii_lowercase());
+    if repo.is_ok_and(|r| s.starts_with(r.trim_start_matches("//?/"))) {
         usage(&format!(
             "{}: outputs are game data and may not go into the repository",
             abs.display()
@@ -129,7 +145,7 @@ pub fn layered(
     let mut s = Settings::default();
     if phone {
         s.files
-            .extend(settings::PHONE_FILES.iter().map(PathBuf::from));
+            .extend(settings::phone_files());
     }
     s.files.extend(extra_files.iter().cloned());
     s.files.extend(c.files.iter().cloned());
@@ -166,7 +182,7 @@ fn main() {
             let out = check_out(
                 &c.out
                     .clone()
-                    .unwrap_or_else(|| Path::new(REPLAY_ROOT).join(&hash).join("translate")),
+                    .unwrap_or_else(|| replay_root().join(&hash).join("translate")),
             );
             let _ = write_translation(&out, &hash, &container, &pairs);
         }

@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
-CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
+CLANG = os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe')
 DEF = re.compile(r'^(?:__attribute__\(\(noinline\)\) )?(?:static )?void f_([0-9a-f]+)\(Cpu \*c\) \{')
 CALL = re.compile(r'\bf_([0-9a-f]+)\(c\)')
 

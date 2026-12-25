@@ -22,12 +22,11 @@ BAREMETAL_LIFT_WRITE_SPILL=1|check, BAREMETAL_LIFT_TSO=relaxed. A lift made with
 give it its own lift folder and --dist folder. The options are recorded in <lift>/.settings, and the script
 refuses a lift folder that was made with different ones.
 
-Compiler and linker: clang and ld64.lld from D:\port\ios\toolchain (LLVM 19.1.7, override with LIFT_LLVM).
+Compiler and linker: clang and ld64.lld of LLVM 19.1.7, from the folder in LIFT_LLVM or BAREMETAL_IOS_LLVM.
 C library declarations: tools/ios/sysroot (shared with the app build). System symbols are bound through
 .tbd stubs that tools/ios/link_stubs.py writes from each dylib's own import list.
 
-The lift folder holds code made from the game: keep it outside the repository and the game folder
-(D:\port\bmvi-lift\lift); the script refuses anything else. The display switches baked into the main
+The lift folder holds code made from the game: keep it outside the repository and the game folder; the script refuses anything else. The display switches baked into the main
 executable are BAREMETAL_OUTPUT (default 1280x720), BAREMETAL_UPSCALER (default 6) and
 BAREMETAL_RENDER_SCALE, as in lift-all.sh; they are recorded in <lift>/.settings.
 """
@@ -36,11 +35,11 @@ from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LLVM = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+LLVM = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
 CLANG, LLD, NM = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe'
 RUNTIME_SRC = ROOT / 'crates' / 'baremetal-recomp' / 'src'
 SYSROOT = ROOT / 'tools' / 'ios' / 'sysroot'     # hand-written C declarations, shared with the app build
-TARGET_DIR = Path(os.environ.get('CARGO_TARGET_DIR', r'D:\port\bmvi-lift\cargo-target'))
+TARGET_DIR = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
 LIFT_OPTIONS = ('BAREMETAL_LIFT_ABI_SPILL', 'BAREMETAL_LIFT_WRITE_SPILL', 'BAREMETAL_LIFT_TSO')   # read by the lifter
 
 

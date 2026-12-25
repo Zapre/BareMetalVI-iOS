@@ -6,10 +6,9 @@
 use std::path::PathBuf;
 
 /// The phone's defaults, then the settings it fetches: the order the app applies them in.
-pub const PHONE_FILES: [&str; 2] = [
-    "D:/port/ios/transfer/phone-defaults.txt",
-    "D:/port/ios/transfer/baremetal.env",
-];
+pub fn phone_files() -> [PathBuf; 2] {
+    ["phone-defaults.txt", "baremetal.env"].map(|f| crate::work_dir().join(f))
+}
 
 /// Settings in the order they apply: files first (in order), then single `NAME=VALUE`s.
 #[derive(Clone, Debug, Default)]

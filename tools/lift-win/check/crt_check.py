@@ -4,13 +4,14 @@
     python tools/lift-win/check/crt_check.py <libvcruntime140.dylib with the patch> <work folder>
 
 Also checks where the barriers are. Exit code 0: every call left the same bytes, rax, rsp and other registers."""
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BIN = Path('D:/port/ios/toolchain/bin')
+BIN = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
 
 
 def main():

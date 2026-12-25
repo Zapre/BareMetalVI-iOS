@@ -3,9 +3,9 @@ r"""The PC end of the phone's network link: serves data to the app and receives 
 
     python tools/ios/transfer_server.py --new-key                       (once: writes the key file)
     python tools/ios/transfer_server.py ^
-        --map library-cache=D:\port\bmvi-data\metal-cache-boot ^
-        --map bootpack=D:\port\bootpack ^
-        --file baremetal.env=D:\port\ios\transfer\baremetal.env
+        --map library-cache=D:\bmvi\metal-cache ^
+        --map bootpack=D:\bmvi\bootpack ^
+        --file baremetal.env=D:\bmvi\baremetal.env
 
 The phone and this PC are in one private Tailscale network. The server listens on this PC's
 tailnet address only (never the LAN or all interfaces), every request must carry the token derived
@@ -94,8 +94,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-DEFAULT_KEY = Path(r"D:\port\ios\transfer\key.txt")
-DEFAULT_UPLOADS = Path(r"D:\port\ios\device-logs")
+WORK = Path(os.environ.get("BAREMETAL_IOS_WORK", Path.home() / "BareMetalVI-iOS-work"))  # as in ios_env.py
+DEFAULT_KEY = WORK / "key.txt"
+DEFAULT_UPLOADS = WORK / "device-logs"
 DEFAULT_PORT = 8765
 CHUNK_MAX = 8 << 20
 SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")

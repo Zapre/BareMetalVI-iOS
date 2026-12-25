@@ -16,6 +16,7 @@ Floating point is the PC's: the same IEEE results; the sign of a NaN made by an 
 Work and output hold code made from the game: outside the repository.
 """
 import argparse
+import os
 import re
 import struct
 import subprocess
@@ -23,7 +24,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-BIN = Path('D:/port/ios/toolchain/bin')
+BIN = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
 CC = {'eq': 'Z', 'ne': '!Z', 'hs': 'CF', 'lo': '!CF', 'mi': 'N', 'pl': '!N', 'vs': 'VF', 'vc': '!VF', 'hi': '(CF&&!Z)', 'ls': '(!CF||Z)',
       'ge': '(N==VF)', 'lt': '(N!=VF)', 'gt': '(!Z&&N==VF)', 'le': '(Z||N!=VF)', 'al': '1'}
 INV = {'eq': 'ne', 'ne': 'eq', 'hs': 'lo', 'lo': 'hs', 'mi': 'pl', 'pl': 'mi', 'vs': 'vc', 'vc': 'vs', 'hi': 'ls', 'ls': 'hi', 'ge': 'lt',

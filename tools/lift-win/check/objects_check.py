@@ -18,7 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
-CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
+CLANG = os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe')
 # The walk of a shard with the step of an entry, the merge behind it, the list of objects to give back, the removal
 # of an entry, the step of an item, the queue and the worker for objects it decodes itself, and what they call.
 REAL = '''258b150 258be00 5441dc0 5442100 9dafb0 9da750 e9520 2593560 2591de0 9db960 9db920 55ae730 4e4f360 4e4f4a0 4e4f490

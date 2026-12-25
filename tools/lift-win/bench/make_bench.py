@@ -14,19 +14,19 @@ functions.
     python make_bench.py expect RECORD.txt      keep the cases with one result at every placement; write expected hashes
     python make_bench.py ios                    build libbench_<variant>.dylib for arm64 iOS into <work>\dist
 
-Inputs: D:\port\bmvi-lift\opt\<lift>\ (lift-split outputs of each option set, made by the options lifter),
+Inputs: BENCH_LIFTS\<lift>\ (lift-split outputs of each option set, made by the options lifter),
 each with its own rt.h and rt_host.c. Everything written is game-derived and stays under
-D:\port\bmvi-lift\bench.
+BENCH_WORK; both default to folders under lift-bench\ in the current folder, which must not be the repository.
 """
 import json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-LLVM = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+LLVM = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
 CLANG, LLD, NM = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe'
-OPT = Path(os.environ.get('BENCH_LIFTS', r'D:\port\bmvi-lift\opt'))
-WORK = Path(os.environ.get('BENCH_WORK', r'D:\port\bmvi-lift\bench'))
+OPT = Path(os.environ.get('BENCH_LIFTS', 'lift-bench/opt'))
+WORK = Path(os.environ.get('BENCH_WORK', 'lift-bench/work'))
 WINCOMPAT = ROOT / 'crates' / 'baremetal-recomp' / 'tests' / 'win-compat'
 UNITS = os.environ.get('BENCH_UNITS', 'tu_00050,tu_00100,tu_00200,tu_00250').split(',')
 IOS = ['--target=arm64-apple-ios17.0', '-O2', '-ffp-contract=off', '-mllvm', '-disable-machine-sink', '-mllvm', '-enable-misched=false',

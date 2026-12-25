@@ -90,7 +90,7 @@ _deflate = None
 def deflate(x):
     global _deflate
     if _deflate is None:
-        lib = ctypes.CDLL(os.environ.get('LIBDEFLATE', 'D:/port/tools/libdeflate/libdeflate.dll'))
+        lib = ctypes.CDLL(os.environ.get('LIBDEFLATE', 'libdeflate.dll'))
         lib.libdeflate_alloc_compressor.restype = ctypes.c_void_p
         lib.libdeflate_zlib_compress.restype = ctypes.c_size_t
         lib.libdeflate_zlib_compress.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]

@@ -8,7 +8,7 @@ r"""Self-test of tools/lift-win/probe.py and the RT_PROBE block of rt.h, on a un
     image address, a field, a pointer followed to its pointee, a null pointer, the hit limit, an item that cannot
     be read, a function not named; with BAREMETAL_PROBE_WHEN=unreadable only the calls with an unmapped pointer
     (logged, not faulted on); and with BAREMETAL_PROBE unset, no output.
-Exit code 1 on any failure. Needs clang (D:\port\ios\toolchain\bin or LIFT_LLVM) and the MSVC linker.
+Exit code 1 on any failure. Needs clang (LIFT_LLVM or BAREMETAL_IOS_LLVM) and the MSVC linker.
 """
 import os, re, subprocess, sys, tempfile
 from pathlib import Path

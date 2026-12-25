@@ -28,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
-CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
+CLANG = os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe')
 CHANGED = {'tu_00037.c': ['102ffa0'], 'tu_00205.c': ['4b4fc60'], 'tu_00118.c': ['2c8fe70']}  # taken from both sides
 SHARED = {'tu_00228.c': ['5305350'], 'tu_00183.c': ['43bebf0']}       # run as themselves on both
 START = re.compile(r'^__attribute__\(\(noinline\)\) void f_([0-9a-f]+)\(Cpu \*c\) \{', re.M)

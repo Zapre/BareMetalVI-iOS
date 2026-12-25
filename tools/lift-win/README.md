@@ -4,12 +4,12 @@ The Windows counterpart of `tools/macos/lift-all.sh`. Owner: the lifter track (`
 
 ```
 set BAREMETAL_RENDER_SCALE=0.5                    (the phone's display values: see below)
-python tools\lift-win\lift_win.py "<game folder>" D:\port\bmvi-lift\lift --jobs 6
+python tools\lift-win\lift_win.py "<game folder>" D:\bmvi\lift-work\lift --jobs 6
 ```
 
 | step | what | tool |
 |---|---|---|
-| `tools` | builds `baremetal-recomp` and `lift_input` for Windows | cargo (`CARGO_TARGET_DIR`, default `D:\port\bmvi-lift\cargo-target`) |
+| `tools` | builds `baremetal-recomp` and `lift_input` for Windows | cargo (`CARGO_TARGET_DIR`, default the repository's `target`) |
 | `input` | the main executable with the load-time patches applied, `<lift>\input\` | `tools/lift-win` (`lift_input`) |
 | `lift` | `lift-split` per image into `<lift>\<stem>\` | `baremetal-recomp` |
 | `runtime` | `<lift>\rt\librt.dylib` (`rt_host.c`, `-DRT_MULTI`) | clang, ld64.lld |
@@ -45,10 +45,10 @@ and one 118 KB lifted image from `Frameworks/` and calls one lifted function thr
 (expected result 1). Make the two dylibs with
 
 ```
-python tools\lift-win\lift_win.py "<game folder>" D:\port\bmvi-lift\check-lift --only msvcp140_codecvt_ids --jobs 1 --dist D:\port\bmvi-lift\dist-check
+python tools\lift-win\lift_win.py "<game folder>" D:\bmvi\lift-work\check-lift --only msvcp140_codecvt_ids --jobs 1 --dist D:\bmvi\lift-work\dist-check
 ```
 
-and bundle them with `build_ipa.py --lift D:\port\bmvi-lift\dist-check`. It proves dlopen of lifted
+and bundle them with `build_ipa.py --lift D:\bmvi\lift-work\dist-check`. It proves dlopen of lifted
 code under the app's signature, `@rpath/librt.dylib`, thread-locals across the two dylibs and execution
 of lifted arm64 code, before the large image exists.
 
@@ -67,15 +67,15 @@ their addresses), nanoseconds for one pass over the timed cases, and that as a s
 ```
 python tools\lift-win\bench\make_bench.py select        # the candidate cases, from the default lift
 set BENCH_ONLY=base & python tools\lift-win\bench\make_bench.py ref   # an x86-64 DLL of the default lift
-rustc -O --edition 2024 tools\lift-win\bench\bench_pc.rs -o D:\port\bmvi-lift\bench\bench_pc.exe
-D:\port\bmvi-lift\bench\bench_pc.exe record D:\port\bmvi-lift\bench\ref\bench_ref_base.dll D:\port\bmvi-lift\bench\record.txt
-python tools\lift-win\bench\make_bench.py expect D:\port\bmvi-lift\bench\record.txt
+rustc -O --edition 2024 tools\lift-win\bench\bench_pc.rs -o D:\bmvi\lift-work\bench\bench_pc.exe
+D:\bmvi\lift-work\bench\bench_pc.exe record D:\bmvi\lift-work\bench\ref\bench_ref_base.dll D:\bmvi\lift-work\bench\record.txt
+python tools\lift-win\bench\make_bench.py expect D:\bmvi\lift-work\bench\record.txt
 python tools\lift-win\bench\make_bench.py ref           # every lift for x86-64, with the expected hashes
-D:\port\bmvi-lift\bench\bench_pc.exe run D:\port\bmvi-lift\bench\ref   # the PC's check: every lift gives the recorded results
-python tools\lift-win\bench\make_bench.py ios           # libbench_<variant>.dylib in D:\port\bmvi-lift\bench\dist
+D:\bmvi\lift-work\bench\bench_pc.exe run D:\bmvi\lift-work\bench\ref   # the PC's check: every lift gives the recorded results
+python tools\lift-win\bench\make_bench.py ios           # libbench_<variant>.dylib in D:\bmvi\lift-work\bench\dist
 ```
 
-The lifts it reads (`D:\port\bmvi-lift\opt\<name>\`, `BENCH_LIFTS`) are `lift-split` outputs of the main
+The lifts it reads (`D:\bmvi\lift-work\opt\<name>\`, `BENCH_LIFTS`) are `lift-split` outputs of the main
 executable, one per option set. The recorder runs the cases in child processes and drops the ones that
 trap, fault or hang on the synthetic input, or whose result does not repeat.
 
@@ -92,7 +92,7 @@ variant. A fault or trap inside a case is caught by the image itself (`bench_cal
 `bench_table.c`: signal handlers for the length of one call, `sigsetjmp`, the runtime's thread state put
 back), so it is a line in the log, not the end of the app. The stand-in for the title's image is
 read-only zeros. Everything under
-`D:\port\bmvi-lift\bench` is game-derived and stays out of the repository.
+`D:\bmvi\lift-work\bench` is game-derived and stays out of the repository.
 
 ## Lift options
 
@@ -110,7 +110,7 @@ folder, `lift_win.py` records the options in `<lift>\.settings` and refuses a fo
 set BAREMETAL_RENDER_SCALE=0.5
 set BAREMETAL_LIFT_ABI_SPILL=1
 set BAREMETAL_LIFT_WRITE_SPILL=1
-python tools\lift-win\lift_win.py "D:\Games\...\game" D:\port\bmvi-lift\lift-aw --jobs 4 --dist D:\port\bmvi-lift\dist-aw
+python tools\lift-win\lift_win.py "D:\Games\...\game" D:\bmvi\lift-work\lift-aw --jobs 4 --dist D:\bmvi\lift-work\dist-aw
 ```
 
 Measured on the title (2026-12-11, 4 jobs beside other builds), the default lift beside `ABI_SPILL=1
@@ -139,8 +139,8 @@ rem the differential suites with the options, and with the check form (0 reports
 set BAREMETAL_LIFT_ABI_SPILL=1 & set BAREMETAL_LIFT_WRITE_SPILL=1
 cargo test --release -p baremetal-recomp --no-fail-fast --test diff --test diff_vex --test diff_bits --test diff_legacy --test kat --test diff_forms
 rem every spill of every function, without running any: clang expands the macros, the tool reads the result
-rustc -O --edition 2024 tools\lift-win\check\spill_check.rs -o D:\port\bmvi-lift\checks-aw\spill_check.exe
-spill_check.exe --jobs 2 D:\port\bmvi-lift\lift-aw\game_scarlett_master ... -- clang.exe --target=arm64-apple-ios17.0 -DRT_TSO -DRT_NEON_HELPERS -isysroot tools\ios\sysroot
+rustc -O --edition 2024 tools\lift-win\check\spill_check.rs -o D:\bmvi\lift-work\checks-aw\spill_check.exe
+spill_check.exe --jobs 2 D:\bmvi\lift-work\lift-aw\game_scarlett_master ... -- clang.exe --target=arm64-apple-ios17.0 -DRT_TSO -DRT_NEON_HELPERS -isysroot tools\ios\sysroot
 rem the bench cases from the new lift and from a WRITE_SPILL=check lift of it (BENCH_LIFTS, BENCH_WORK, BENCH_ONLY=aw,base)
 python tools\lift-win\bench\make_bench.py ref  &  bench_pc.exe run <folder of the DLLs>
 ```
@@ -171,8 +171,8 @@ changed. Measured on a copy of the phone's lift (4 jobs, beside other builds):
 `lift_input` bakes (`BAREMETAL_STREAM_POOL_MIB`, an output size), without writing to the lift folder or
 its dist folder:
 
-    python tools/lift-win/variant.py <game folder> D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist ^
-        D:\port\bmvi-lift\p2048\a D:\port\bmvi-lift\dist-p2048 --set BAREMETAL_STREAM_POOL_MIB=2048
+    python tools/lift-win/variant.py <game folder> D:\bmvi\lift-work\lift D:\bmvi\lift-work\dist ^
+        D:\bmvi\lift-work\p2048\a D:\bmvi\lift-work\dist-p2048 --set BAREMETAL_STREAM_POOL_MIB=2048
 
 It lifts the changed input into the work folder, takes the units whose text differs from the lift's,
 compiles those with the lift's own `rt.h` and flags (`build.json`), links the image from the lift's other
@@ -195,9 +195,9 @@ minutes for the default lift (the unit compiles twice, 90 s each) and 3 for the 
 `recompile.py` makes a dist folder from a lift that is already built, compiled again with a build flag of
 `rt.h`, without lifting anything and without writing to the lift folder or its dist folder:
 
-    python tools/lift-win/recompile.py D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist-p2048 ^
-        D:\port\bmvi-lift\p2048-fence\a D:\port\bmvi-lift\dist-p2048-fence ^
-        --define RT_LOCK_FENCE --overlay D:\port\bmvi-lift\p2048\a\build --jobs 6
+    python tools/lift-win/recompile.py D:\bmvi\lift-work\lift D:\bmvi\lift-work\dist-p2048 ^
+        D:\bmvi\lift-work\p2048-fence\a D:\bmvi\lift-work\dist-p2048-fence ^
+        --define RT_LOCK_FENCE --overlay D:\bmvi\lift-work\p2048\a\build --jobs 6
 
 `RT_LOCK_FENCE` puts a full barrier (`dmb ish`) after every locked instruction and every `xchg` with memory, a
 failed compare-exchange included (`rt.h`, the block between `RT_LOCK_FENCE begin` and `end`: macros around the
@@ -366,10 +366,10 @@ checkout's header, and every function that uses a helper the header has changed 
 them, when they are entered. Only the units that define those functions are compiled again, with `-DRT_PROBE`;
 nothing is lifted, and the lift and the folders the base was built from are only read:
 
-    python tools/lift-win/probe.py D:\port\bmvi-lift\lift D:\port\bmvi-lift\dist-p2048-fence ^
-        D:\port\bmvi-lift\probe-7645f0\work D:\port\bmvi-lift\probe-7645f0\dist ^
-        --rva game_scarlett_master:7645f0 --overlay D:\port\bmvi-lift\p2048\a\build ^
-        --base-build D:\port\bmvi-lift\p2048-fence\a
+    python tools/lift-win/probe.py D:\bmvi\lift-work\lift D:\bmvi\lift-work\dist-p2048-fence ^
+        D:\bmvi\lift-work\probe-7645f0\work D:\bmvi\lift-work\probe-7645f0\dist ^
+        --rva game_scarlett_master:7645f0 --overlay D:\bmvi\lift-work\p2048\a\build ^
+        --base-build D:\bmvi\lift-work\p2048-fence\a
 
 `--base-build` is the work folder of the `recompile.py` run that made the base dist folder: the probed units are
 compiled with its flags (here `-DRT_LOCK_FENCE`) and linked with its objects. Each unit gets the `rt.h` block
@@ -413,7 +413,7 @@ When the app has used 90 s of CPU within a few minutes, iOS writes a `metrickit-
 `cpuExceptionDiagnostics`: a sampled call tree of the whole process, which the app uploads beside its logs. The
 script names those samples:
 
-    python tools/lift-win/check/metrickit_profile.py "D:\port\bmvi-lift\dist-p2048-fence;<folder with BareMetal>" ^
+    python tools/lift-win/check/metrickit_profile.py "D:\bmvi\lift-work\dist-p2048-fence;<folder with BareMetal>" ^
         <report.json> [<report.json> ...] [--pcs]
 
 The first argument holds `;`-separated folders. It finds each frame's binary by UUID among their Mach-O files (a dist
@@ -458,9 +458,9 @@ CPU as the oracle instead of Rosetta 2.
 The snippet tests check instruction forms. `check/fndiff.py` checks whole functions of a built lift: a function
 and every function it calls directly, as lifted C, against the title's own x86-64 code on this PC's CPU.
 
-    python tools/lift-win/check/fndiff.py D:\port\bmvi-lift\lift-aw D:\port\bmvi-lift\fndiff\aw ^
+    python tools/lift-win/check/fndiff.py D:\bmvi\lift-work\lift-aw D:\bmvi\lift-work\fndiff\aw ^
         4d9da60 50f6bb0@71bfd00:100 --cases 1000 --timeout 100 ^
-        --define RT_TSO --define RT_LOCK_FENCE --include D:\port\bmvi-lift\p2048-fence\aw\rt_flag.h
+        --define RT_TSO --define RT_LOCK_FENCE --include D:\bmvi\lift-work\p2048-fence\aw\rt_flag.h
 
 How a run is set up:
 - **The image.** It is laid out by RVA and mapped at its preferred base. Every IAT slot points at an address of its

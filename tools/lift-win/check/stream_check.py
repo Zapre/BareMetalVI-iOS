@@ -17,7 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RECOMP = ROOT / 'crates' / 'baremetal-recomp'
-CLANG = os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe')
+CLANG = os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe')
 CHANGED = ['50141e0', '1b2e60', '1b2cd0', '2592c50', '2591de0', '2594620', '3e44840']      # taken from both folders
 SHARED = ['f7bd0', '5014330', '5014370', '50143f0', '14c640', '4f8ea40', '4f8eb60', '4dab690', '4dab6b0', '4dab720', '3e43ea0',
           '67e510', '67e520', '3e449c0', '3e44a00', '3e44a50', '3e44d20', '3e44d30', '3e44d50', '3e45000', '3e450e0', '3e450f0', '3e45110',

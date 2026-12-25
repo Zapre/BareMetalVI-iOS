@@ -89,7 +89,7 @@ def main():
     exe = w / 'queue.exe'
     exe.unlink(missing_ok=True)
     compat = RECOMP / 'tests' / 'win-compat'
-    subprocess.run([os.environ.get('BAREMETAL_TEST_CLANG', r'D:\port\ios\toolchain\bin\clang.exe'), '--target=x86_64-pc-windows-msvc', '-O2',
+    subprocess.run([os.environ.get('BAREMETAL_TEST_CLANG') or os.path.join(os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'), 'clang.exe'), '--target=x86_64-pc-windows-msvc', '-O2',
                     '-ffp-contract=off', '-w', '-mcx16', '-msse4.1', '-mf16c', '-DRT_MULTI', '-D_CRT_SECURE_NO_WARNINGS', '-DRT_TSO', '-isystem', compat,
                     '-I', w, w / 'queue.c', w / 'rt_host.c', compat / 'win_compat.c', '-o', exe], check=True)
     rc = 0

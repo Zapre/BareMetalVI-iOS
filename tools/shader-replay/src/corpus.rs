@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-pub const DEFAULT_CORPUS: &str = "D:/port/larp-run/cache/pipelines/created-shaders.bin";
+pub fn default_corpus() -> std::path::PathBuf {
+    crate::work_dir().join("created-shaders.bin")
+}
 
 pub fn short_hash(container: &[u8]) -> String {
     blake3::hash(container).to_hex()[..16].to_string()

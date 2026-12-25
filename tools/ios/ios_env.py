@@ -4,7 +4,7 @@ r"""Environment for building this workspace for the iPhone on a PC with no Mac a
     python tools/ios/ios_env.py cargo check --workspace --target aarch64-apple-ios -j 4
 
 runs the given command with:
-  - clang, ld64.lld and llvm-ar on PATH (LLVM 19 from BAREMETAL_IOS_LLVM, default D:\port\ios\toolchain\bin;
+  - clang, ld64.lld and llvm-ar on PATH (LLVM 19 from BAREMETAL_IOS_LLVM, default C:\Program Files\LLVM\bin;
     llvm-ar from the pinned Rust toolchain's llvm-tools component);
   - CC/AR for aarch64-apple-ios, so build scripts that compile C (the `cc` crate) use them;
   - SDKROOT = tools/ios/sysroot: our own minimal C declarations, so nothing asks for `xcrun` or Xcode;
@@ -22,7 +22,12 @@ MIN_OS = "17.0"
 
 
 def llvm_bin() -> Path:
-    return Path(os.environ.get("BAREMETAL_IOS_LLVM", r"D:\port\ios\toolchain\bin"))
+    return Path(os.environ.get("BAREMETAL_IOS_LLVM", r"C:\Program Files\LLVM\bin"))
+
+
+def work_dir() -> Path:
+    """Where keys, received logs and other files of this PC live: never in the repository."""
+    return Path(os.environ.get("BAREMETAL_IOS_WORK", Path.home() / "BareMetalVI-iOS-work"))
 
 
 def rust_llvm_tools() -> Path:

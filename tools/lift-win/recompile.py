@@ -35,7 +35,7 @@ from pathlib import Path
 import os
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LLVM = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin'))
+LLVM = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin'))
 CLANG, LLD, NM, OBJDUMP = LLVM / 'clang.exe', LLVM / 'ld64.lld.exe', LLVM / 'llvm-nm.exe', LLVM / 'llvm-objdump.exe'
 LINK = ['-dylib', '-arch', 'arm64', '-platform_version', 'ios', '17.0', '17.0']
 REPORT = []

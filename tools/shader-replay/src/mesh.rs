@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use crate::child::{restrict_self, run_child};
-use crate::{Common, REPLAY_ROOT, check_out, layered, usage};
+use crate::{Common, replay_root, check_out, layered, usage};
 
 const SWITCH: &str = "BAREMETAL_SHADER_MESH_COUNTS";
 /// The target's width and height.
@@ -41,7 +41,7 @@ pub fn run(c: Common) {
     let out = check_out(
         &c.out
             .clone()
-            .unwrap_or_else(|| Path::new(REPLAY_ROOT).join("mesh-counts")),
+            .unwrap_or_else(|| replay_root().join("mesh-counts")),
     );
     let counts: Vec<(u16, u16)> = if c.rest.is_empty() {
         COUNTS.to_vec()
@@ -142,7 +142,7 @@ pub fn pipelines(c: Common) {
     let out = check_out(
         &c.out
             .clone()
-            .unwrap_or_else(|| Path::new(REPLAY_ROOT).join("mesh-pipelines")),
+            .unwrap_or_else(|| replay_root().join("mesh-pipelines")),
     );
     let settings = layered(c.phone_env, &[], &c.settings, &[]);
     settings.apply().unwrap_or_else(|e| usage(&e));

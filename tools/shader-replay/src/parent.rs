@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::child::{Outcome, run_child};
 use crate::settings::Settings;
-use crate::{Common, REPLAY_ROOT, check_out, layered};
+use crate::{Common, replay_root, check_out, layered};
 
 /// Seconds a child may take to set up (translate, build the heap) before it is killed.
 const SETUP_S: f64 = 120.0;
@@ -139,7 +139,7 @@ pub fn run(c: Common) {
     let out = check_out(
         &c.out
             .clone()
-            .unwrap_or_else(|| Path::new(REPLAY_ROOT).join(&hash).join(&stem)),
+            .unwrap_or_else(|| replay_root().join(&hash).join(&stem)),
     );
     let tdir = check_out(&out.join("translate"));
     let Ok(dxil) = crate::write_translation(&tdir, &hash, &container, &pairs) else {

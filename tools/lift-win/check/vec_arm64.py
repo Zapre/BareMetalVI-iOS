@@ -4,6 +4,7 @@
 
 Without --header the test takes rt.h and rt_vec.h of this checkout. --quick leaves out the 2^32 cases of vpmaddubsw.
 Exit code 0: no input gave another result."""
+import os
 import argparse
 import subprocess
 import sys
@@ -16,7 +17,7 @@ REPO = HERE.parents[2]
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('work', type=Path)
-    ap.add_argument('--clang', type=Path, default=Path('D:/port/ios/toolchain/bin'))
+    ap.add_argument('--clang', type=Path, default=Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin')))
     ap.add_argument('--header', type=Path)
     ap.add_argument('--cases', type=int, default=200000)
     ap.add_argument('--quick', action='store_true')

@@ -119,6 +119,14 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "a number of the PC link of tools/ios/transfer_server.py, not of the runtime",
     ),
     (
+        "BAREMETAL_IOS_LLVM",
+        "the folder of clang and ld64.lld for the tools (tools/ios/ios_env.py)",
+    ),
+    (
+        "BAREMETAL_IOS_WORK",
+        "the folder for a PC's own files, which the tools use (tools/ios/ios_env.py)",
+    ),
+    (
         "BAREMETAL_PROBE",
         "the address watch of tools/lift-win, compiled into a lift only when it is asked for",
     ),

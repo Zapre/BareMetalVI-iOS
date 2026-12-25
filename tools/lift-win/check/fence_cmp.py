@@ -24,7 +24,7 @@ Exit code 1 when a function without a site differs, the names differ, or an atom
 import os, re, subprocess, sys
 from pathlib import Path
 
-OBJDUMP = Path(os.environ.get('LIFT_LLVM', r'D:\port\ios\toolchain\bin')) / 'llvm-objdump.exe'
+OBJDUMP = Path(os.environ.get('LIFT_LLVM') or os.environ.get('BAREMETAL_IOS_LLVM', r'C:\Program Files\LLVM\bin')) / 'llvm-objdump.exe'
 HEAD = re.compile(r'^[0-9a-f]+ <(.+)>:\s*$')
 INSN = re.compile(r'^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$')
 RELOC = re.compile(r'^\s*[0-9a-f]+:\s+(ARM64_RELOC_\S+)\s+(.*)$')

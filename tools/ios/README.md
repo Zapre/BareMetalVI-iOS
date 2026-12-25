@@ -14,8 +14,8 @@ need are our own (`sysroot/`).
 
 ## One-time setup on the PC
 
-1. **LLVM 19** (clang, ld64.lld). On this PC it is unpacked in `D:\port\ios\toolchain` (official
-   LLVM 19.1.7 release, steps in `D:\port\ios\README.md`). Elsewhere set `BAREMETAL_IOS_LLVM` to
+1. **LLVM 19** (clang, ld64.lld), the official LLVM 19.1.7 release for Windows; the steps are in
+   [docs/ios.md](../../docs/ios.md). If it is not in `C:\Program Files\LLVM\bin`, set `BAREMETAL_IOS_LLVM` to
    its `bin` folder.
 2. **Rust target and archiver**, for the toolchain pinned in `rust-toolchain.toml`:
 
@@ -28,9 +28,9 @@ need are our own (`sysroot/`).
 
 ```
 python tools/ios/ios_env.py cargo check --workspace --target aarch64-apple-ios -j 4
-python tools/ios/build_ipa.py --target-dir D:\port\ios\bmvi\target --out D:\port\ios\bmvi\out ^
-    --lift D:\port\bmvi-lift\lift ^
-    --data library-cache=D:\port\bmvi-data\metal-cache-tests ^
+python tools/ios/build_ipa.py --target-dir D:\bmvi\target --out D:\bmvi\out ^
+    --lift D:\bmvi\lift-work\lift ^
+    --data library-cache=D:\bmvi\metal-cache-tests ^
     --blob-mb 1300
 ```
 
@@ -140,8 +140,8 @@ and installs, and everything else travels over a private network (Tailscale on b
 `port-pc`). `transfer_server.py` is the PC end, `apps/baremetal-ios/src/sync.rs` the phone end.
 
 ```
-python tools/ios/transfer_server.py --new-key            (once; D:\port\ios\transfer\key.txt, never in a repository)
-D:\port\ios\transfer\serve.cmd                            (the server, as it is run on this PC)
+python tools/ios/transfer_server.py --new-key            (once; <BAREMETAL_IOS_WORK>/key.txt, never in a repository)
+python tools/ios/transfer_server.py --map ... --file ...  (the server; the mappings are explained in its --help)
 ```
 
 - **Where it listens:** on this PC's tailnet address only (`tailscale ip -4`), port 8765. It refuses to
@@ -177,7 +177,7 @@ D:\port\ios\transfer\serve.cmd                            (the server, as it is 
   stream is the limit there and the total grows with the number of streams. A bulk mode (one
   archive per folder) would add nothing to this: the pieces and packs already are that, without a
   second copy of the data on the PC.
-- **Up:** `D:\port\ios\device-logs\<build>\<launch time>\` gets `logs/`, `runtime-seeds.txt` and
+- **Up:** `<BAREMETAL_IOS_WORK>\device-logs\<build>\<launch time>\` gets `logs/`, `runtime-seeds.txt` and
   `library-cache/missing/` (`prebake --misses` reads that folder's parent as a cache). The phone
   removes a note once the PC has it and the note's library is in the phone's library cache.
 - **Test without a phone:** `cargo run -p baremetal-ios --example sync_cli -- <key file> <host> <folder>
@@ -198,7 +198,7 @@ crate of the runtime, and the lifted code (iOS runs only code signed inside the 
 
 **Fallback with no network: everything in the `.ipa`** (`--data`). The app copies bundle data to
 Documents at first launch (a clone on the phone: no time, no second copy). Measured: the app, 16
-lifted DLLs, the boot shader cache (345 MB) and `D:\port\bootpack` at 2.3 GB give a 2,643 MB `.ipa`
+lifted DLLs, the boot shader cache (345 MB) and the boot pack at 2.3 GB give a 2,643 MB `.ipa`
 (packs and libraries barely compress); built and zipped in 2 minutes. With the main executable's
 lift (about 1.3 GB of code, which deflates about 2.5 times) expect 3.1 to 3.2 GB, still under the
 4 GB limit of a plain zip. Results then come back by hand with the **Zip** button.
@@ -277,7 +277,7 @@ the PC over the miss source's connections, and the PC answers with its cache fil
 
 The owner signs and installs each `.ipa` with their signing service. On this PC, zsign 1.1.3
 (github.com/zhlynn/zsign release `zsign-windows-x64.zip`, MIT, SHA-256 checked against the release's
-`SHA256SUMS.txt`; in `D:\port\ios\devtools`) is used only as an acceptance test: `zsign -a`
+`SHA256SUMS.txt`) is used only as an acceptance test: `zsign -a`
 (ad-hoc) re-signs the whole bundle, lifted dylibs and the 1.3 GB generated library included, in 5 s.
 It could sign for real with the owner's certificate and profile, if their service hands those out;
 nothing depends on it.
@@ -341,6 +341,6 @@ Tailscale on, open it and tap Boot). The screen stays awake for as long as the a
   phone's wired memory and the count of warnings, once a second (`status.rs`).
 - **The log view while a title runs** shows the last lines only, every 3 s: drawing the whole text for every line
   cost 8 % of the samples in a CPU report. The file and the PC still get every line.
-- **Lift bench.** `--lift` may be given twice: with `D:\port\bmvi-lift\bench\dist` as the second folder the
+- **Lift bench.** `--lift` may be given twice: with `D:\bmvi\lift-work\bench\dist` as the second folder the
   bundle carries the lifter's `libbench_*.dylib` variants (46 MB), and Checks runs them last
   (`tools/lift-win/bench/lift_bench.rs`): each against x86-64 results, with its time. Without them Checks skips it.
